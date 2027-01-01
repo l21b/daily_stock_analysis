@@ -256,3 +256,43 @@ def test_main_skips_when_sync_env_missing(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.delenv("QDII_SYNC_URL", raising=False)
     monkeypatch.delenv("QDII_SYNC_TOKEN", raising=False)
     assert main(["--db-path", str(db_path)]) == 0
+
+
+def test_us_market_review_prefers_blockquote_when_summary_is_title(tmp_path: Path) -> None:
+    db_path = tmp_path / "review.db"
+    _init_test_db(db_path)
+    conn = sqlite3.connect(str(db_path))
+    try:
+        ctx = {
+            "market_review_region": "us",
+            "market_review_payload": {
+                "region": "us",
+                "date": "2027-01-01",
+                "title": "📉 2027-01-01 大盘复盘",
+                "indices": [],
+                "markdown_report": "## 📉 2027-01-01 大盘复盘\n\n> 三大指数温和回调，VIX 维持低位，建议控制仓位观察支撑。\n\n### 一、盘面总览\n正文内容",
+            },
+        }
+        conn.execute(
+            """
+            INSERT INTO analysis_history (
+                code, name, report_type, analysis_summary, context_snapshot, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "MARKET",
+                "大盘复盘",
+                "market_review",
+                "📉 2027-01-01 大盘复盘",
+                json.dumps(ctx, ensure_ascii=False),
+                "2027-01-01T15:10:00",
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    payload = build_us_sync_payload(db_path)
+    assert payload["marketReview"] is not None
+    assert payload["marketReview"]["summary"] == "三大指数温和回调，VIX 维持低位，建议控制仓位观察支撑。"
+

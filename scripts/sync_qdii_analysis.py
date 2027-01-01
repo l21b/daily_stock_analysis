@@ -281,17 +281,29 @@ def _extract_us_market_review(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         or "",
         MAX_MARKDOWN_CHARS,
     )
+    title = _clean_text(us_payload.get("title") or "美股大盘复盘", 80)
     summary = _clean_text(
         row.get("analysis_summary") or raw_result.get("analysis_summary") or "",
         MAX_SUMMARY_CHARS,
     )
-    if not summary and markdown:
-        first_lines = [
-            ln.strip().lstrip("#>-* ")
+    if markdown and (not summary or summary == title or len(summary) < 28):
+        quote_lines = [
+            ln.strip().lstrip("> ").strip()
             for ln in markdown.splitlines()
-            if ln.strip() and not ln.strip().startswith("---")
+            if ln.strip().startswith(">")
         ]
-        summary = _clean_text(" ".join(first_lines[:3]), MAX_SUMMARY_CHARS)
+        if quote_lines:
+            summary = _clean_text(" ".join(quote_lines[:2]), MAX_SUMMARY_CHARS)
+        else:
+            body_lines = [
+                ln.strip().lstrip("-*• ").strip()
+                for ln in markdown.splitlines()
+                if ln.strip()
+                and not ln.strip().startswith("#")
+                and not ln.strip().startswith("---")
+            ]
+            if body_lines:
+                summary = _clean_text(" ".join(body_lines[:2]), MAX_SUMMARY_CHARS)
 
     if not summary and not markdown and not indices:
         return None
@@ -299,7 +311,7 @@ def _extract_us_market_review(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return {
         "region": "us",
         "date": _clean_text(us_payload.get("date"), 32),
-        "title": _clean_text(us_payload.get("title") or "美股大盘复盘", 80),
+        "title": title,
         "summary": summary,
         "indices": indices,
         "markdown": markdown,

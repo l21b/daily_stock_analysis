@@ -1,0 +1,44 @@
+name: Actions Keepalive
+
+on:
+  # Run twice a month so GitHub's 60-day inactivity rule never disables scheduled workflows.
+  schedule:
+    - cron: '0 2 1,20 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: actions-keepalive
+  cancel-in-progress: true
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Refresh isolated keepalive branch (never touches main)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          TMP_DIR="$(mktemp -d)"
+          cd "$TMP_DIR"
+          git init -q
+          git checkout --orphan actions-keepalive
+          printf "last_keepalive_utc=%s\n" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" > keepalive.txt
+          git add keepalive.txt
+          git commit -q -m "chore: keep scheduled GitHub Actions active"
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git push --force origin actions-keepalive:actions-keepalive
+
+      - name: Ensure daily analysis workflow stays enabled
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow enable 00-daily-analysis.yml --repo "${GITHUB_REPOSITORY}" || true
