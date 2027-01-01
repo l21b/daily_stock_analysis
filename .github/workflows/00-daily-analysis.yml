@@ -456,11 +456,10 @@ jobs:
           NOTIFICATION_DAILY_DIGEST_ENABLED: ${{ vars.NOTIFICATION_DAILY_DIGEST_ENABLED || secrets.NOTIFICATION_DAILY_DIGEST_ENABLED || 'false' }}
 
           # ==========================================
-          # 自选股配置
+          # 美股指数配置（仅标普500 / 纳指100，不包含个人自选股）
           # ==========================================
-          # 避免直接写入 STOCK_LIST，保留同名 Environment variables 的 runner 环境值。
-          STOCK_LIST_CONFIG: ${{ vars.STOCK_LIST || secrets.STOCK_LIST }}
-          MARKET_REVIEW_REGION: ${{ vars.MARKET_REVIEW_REGION || secrets.MARKET_REVIEW_REGION || 'cn' }}
+          STOCK_LIST: 'SPY,QQQ'
+          MARKET_REVIEW_REGION: 'us'
           MARKET_REVIEW_COLOR_SCHEME: ${{ vars.MARKET_REVIEW_COLOR_SCHEME || secrets.MARKET_REVIEW_COLOR_SCHEME || 'green_up' }}
           
           # ==========================================
@@ -489,15 +488,9 @@ jobs:
           REALTIME_SOURCE_PRIORITY: ${{ vars.REALTIME_SOURCE_PRIORITY }}
           
         run: |
-          # 解析自选股配置：
-          # 1. Repository/Environment secrets 或 Repository variables（STOCK_LIST_CONFIG）
-          # 2. 同名 Environment variables 注入的 runner 环境变量（STOCK_LIST）
-          # 3. 最小默认值
-          if [ -n "${STOCK_LIST_CONFIG:-}" ]; then
-            export STOCK_LIST="$STOCK_LIST_CONFIG"
-          elif [ -z "${STOCK_LIST:-}" ]; then
-            export STOCK_LIST="600519"
-          fi
+          # 强制仅分析美股双指数 ETF（标普500=SPY，纳指100=QQQ），不加载个人自选股
+          export STOCK_LIST="SPY,QQQ"
+          export MARKET_REVIEW_REGION="us"
 
           # 处理 LITELLM YAML 配置文件
           if [ -n "$LITELLM_CONFIG_YAML" ] && [ -n "$LITELLM_CONFIG" ]; then
@@ -609,7 +602,16 @@ jobs:
           else
             python main.py $FORCE_RUN_ARG
           fi
-      
+
+      - name: 同步美股 AI 分析到 Cloudflare QDII 看板
+        if: always()
+        continue-on-error: true
+        env:
+          QDII_SYNC_URL: ${{ secrets.QDII_SYNC_URL || vars.QDII_SYNC_URL }}
+          QDII_SYNC_TOKEN: ${{ secrets.QDII_SYNC_TOKEN }}
+        run: |
+          python scripts/sync_qdii_analysis.py
+
       - name: 上传分析报告
         uses: actions/upload-artifact@v6
         if: always()
