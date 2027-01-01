@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import sqlite3
 import sys
 import tempfile
 import unittest
-from datetime import date
+from contextlib import closing
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -20,6 +23,7 @@ from fastapi.testclient import TestClient
 import src.auth as auth
 from api.app import create_app
 from src.config import Config
+from src.services.portfolio_alerts import PortfolioRiskAlert, evaluate_portfolio_risk_alert
 from src.services.portfolio_service import PortfolioBusyError, PortfolioService
 from src.storage import DatabaseManager
 
@@ -119,6 +123,20 @@ class PortfolioApiTestCase(unittest.TestCase):
         self.assertEqual(trade_resp.status_code, 200, trade_resp.text)
         self._save_close(symbol, date(2026, 1, 3), 110.0)
         return account_id
+
+    def test_fx_refresh_timeout_without_cache_does_not_store_a_rate(self) -> None:
+        service = PortfolioService()
+        aid = service.create_account(name="FX", broker="Demo", market="us", base_currency="USD")["id"]
+        day = date(2026, 1, 4)
+        with patch("src.services.portfolio_service.yf") as provider:
+            provider.Ticker.return_value.history.side_effect = TimeoutError("timeout")
+            response = self.client.post(
+                "/api/v1/portfolio/fx/refresh", params={"account_id": aid, "as_of": day.isoformat()},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual((result["updated_count"], result["stale_count"], result["error_count"]), (0, 0, 1))
+        self.assertIsNone(service.repo.get_latest_fx_rate(from_currency="USD", to_currency="CNY", as_of=day))
 
     def test_event_api_rejects_non_finite_numbers_without_writes(self) -> None:
         aid = self._create_position()
@@ -262,6 +280,43 @@ class PortfolioApiTestCase(unittest.TestCase):
                 selected = response.json()
                 self.assertEqual(selected["total_market_value"], 700)
                 self.assertEqual(selected["accounts"][0]["total_market_value_aggregate"], 700)
+
+    def test_historical_exchange_today_uses_end_of_day_before_and_after_close(self) -> None:
+        aid = self._create_position(symbol="AAPL", market="us", currency="USD")
+        self._save_close("AAPL", date(2026, 1, 9), 118)
+        self._save_close("AAPL", date(2026, 1, 13), 130)
+        params = {"account_id": aid, "as_of": "2026-01-12", "include_realtime": False}
+        with patch("src.services.portfolio_service.date", wraps=date) as clock, patch(
+            "src.services.portfolio_service.datetime",
+        ) as instant:
+            clock.today.return_value = date(2026, 1, 13)
+            # Both New York noon and close are already January 13 in Shanghai.
+            for hour in (17, 21):
+                with self.subTest(hour=hour):
+                    instant.now.return_value = datetime(2026, 1, 12, hour, tzinfo=timezone.utc)
+                    response = self.client.get("/api/v1/portfolio/snapshot", params=params)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    pos = response.json()["accounts"][0]["positions"][0]
+                    self.assertEqual(pos["price_date"], "2026-01-09")
+                    self.assertTrue(pos["price_stale"])
+
+    def test_weekend_close_recomputes_staleness_without_looking_ahead(self) -> None:
+        aid = self._create_position()
+        friday, sunday, monday = date(2026, 1, 9), date(2026, 1, 11), date(2026, 1, 12)
+        self._save_close("600519", friday, 118.0)
+        self._save_close("600519", date(2026, 1, 13), 130.0)
+        for day, stale in [(sunday, False), (monday, True), (sunday, False)]:
+            with self.subTest(day=day):
+                response = self.client.get(
+                    "/api/v1/portfolio/snapshot",
+                    params={"account_id": aid, "as_of": day.isoformat(), "include_realtime": False},
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                position = response.json()["accounts"][0]["positions"][0]
+                self.assertEqual(position["price_date"], friday.isoformat())
+                self.assertTrue(position["price_available"])
+                self.assertEqual(position["market_value_base"], 1180.0)
+                self.assertEqual(position["price_stale"], stale)
 
     def test_snapshot_include_realtime_false_skips_realtime_quote(self) -> None:
         today = date.today()
@@ -447,6 +502,227 @@ class PortfolioApiTestCase(unittest.TestCase):
             payload = list_resp.json()
             self.assertEqual(payload["total"], 0)
             self.assertEqual(payload["items"], [])
+
+    def test_stop_loss_at_exact_threshold_after_cost_replay(self) -> None:
+        day = date.today()
+        account = self.client.post(
+            "/api/v1/portfolio/accounts",
+            json={"name": "Replay", "market": "cn", "base_currency": "CNY"},
+        )
+        self.assertEqual(account.status_code, 200, account.text)
+        account_id = account.json()["id"]
+        trade = self.client.post(
+            "/api/v1/portfolio/trades",
+            json={
+                "account_id": account_id, "symbol": "600519", "trade_date": day.isoformat(),
+                "side": "buy", "quantity": 3, "price": 7.10, "market": "cn", "currency": "CNY",
+            },
+        )
+        self.assertEqual(trade.status_code, 200, trade.text)
+        self._save_close("600519", day, 6.39)
+        with patch.multiple(
+            Config.get_instance(),
+            portfolio_risk_stop_loss_alert_pct=10.0,
+            portfolio_risk_stop_loss_near_ratio=0.8,
+        ), patch(
+            "src.services.portfolio_risk_service.PortfolioRiskService._fetch_belong_boards", return_value=[]
+        ), patch.object(PortfolioService, "_fetch_realtime_position_price", return_value=(None, None)):
+            for method in ("fifo", "avg"):
+                with self.subTest(cost_method=method):
+                    response = self.client.get(
+                        "/api/v1/portfolio/risk",
+                        params={"account_id": account_id, "cost_method": method, "include_realtime": False},
+                    )
+                    self.assertEqual(response.status_code, 200, response.text)
+                    stop_loss = response.json()["stop_loss"]
+                    self.assertEqual(stop_loss["items"][0]["loss_pct"], 10.0)
+                    self.assertEqual(stop_loss["triggered_count"], 1)
+                    self.assertTrue(stop_loss["items"][0]["is_triggered"])
+            alert = evaluate_portfolio_risk_alert(PortfolioRiskAlert(
+                target_scope="portfolio_account", target=str(account_id),
+                alert_type="portfolio_stop_loss", parameters={"mode": "breach"},
+            ))
+            self.assertTrue(alert["triggered"])
+
+    def test_recurring_cost_stop_loss_from_buys_and_split(self) -> None:
+        service = PortfolioService()
+        day = date.today()
+        aid = service.create_account(name="Recurring", broker="Demo", market="cn", base_currency="CNY")["id"]
+        key = {"account_id": aid, "market": "cn", "currency": "CNY"}
+        for symbol, quantity, price in [("600519", 200, 2), ("600519", 100, 4), ("000001", 1, 8)]:
+            service.record_trade(
+                **key, symbol=symbol, trade_date=day - timedelta(days=1), side="buy", quantity=quantity, price=price,
+            )
+        service.record_corporate_action(
+            **key, symbol="000001", effective_date=day, action_type="split_adjustment", split_ratio=3,
+        )
+        rule = PortfolioRiskAlert(
+            target_scope="portfolio_account", target=str(aid),
+            alert_type="portfolio_stop_loss", parameters={"mode": "breach"},
+        )
+        with patch.multiple(
+            Config.get_instance(), portfolio_risk_stop_loss_alert_pct=10.0, portfolio_risk_stop_loss_near_ratio=0.8,
+        ), patch(
+            "src.services.portfolio_risk_service.PortfolioRiskService._fetch_belong_boards", return_value=[],
+        ), patch.object(PortfolioService, "_fetch_realtime_position_price", return_value=(None, None)):
+            for close, expected in [(2.40, True), (2.4000000001, False), (2.3999999999, True)]:
+                for symbol in ("600519", "000001"):
+                    self._save_close(symbol, day, close)
+                for method in ("fifo", "avg"):
+                    with self.subTest(method=method, close=close):
+                        response = self.client.get(
+                            "/api/v1/portfolio/risk",
+                            params={"account_id": aid, "cost_method": method, "include_realtime": False},
+                        )
+                        self.assertEqual(response.status_code, 200, response.text)
+                        result = response.json()["stop_loss"]
+                        self.assertEqual(result["near_count"], 2)
+                        self.assertEqual([item["loss_pct"] for item in result["items"]], [10.0, 10.0])
+                        self.assertEqual({item["symbol"]: item["is_triggered"] for item in result["items"]},
+                                         {"600519": expected, "000001": expected})
+                        self.assertEqual(result["triggered_count"], 2 if expected else 0)
+                with self.subTest(path="alert", close=close):
+                    self.assertEqual(evaluate_portfolio_risk_alert(rule)["triggered"], expected)
+
+    def test_fractional_boundary_legacy_ledger_replays_through_api(self) -> None:
+        service = PortfolioService()
+        aid = service.create_account(name="Legacy", broker="Demo", market="cn", base_currency="CNY")["id"]
+        key = {"account_id": aid, "market": "cn", "currency": "CNY", "symbol": "600519"}
+        day = date.today()
+        for offset, side, qty in [(4, "buy", 1), (3, "sell", 0.99999999), (2, "buy", 1)]:
+            service.record_trade(**key, trade_date=day - timedelta(days=offset), side=side, quantity=qty, price=10)
+        service.record_corporate_action(
+            **key, effective_date=day - timedelta(days=1), action_type="split_adjustment", split_ratio=2,
+        )
+        # Seed an already accepted sale without passing through today's write validation.
+        service.repo.add_trade(
+            **key, trade_date=day, trade_uid=None, side="sell", quantity=2.00000002, price=5, fee=0, tax=0,
+        )
+        self._assert_closed_ledger(aid)
+
+    def test_split_first_legacy_ledger_replays_through_api_and_alert(self) -> None:
+        service = PortfolioService()
+        aid = service.create_account(name="Split", broker="Demo", market="cn", base_currency="CNY")["id"]
+        key = {"account_id": aid, "market": "cn", "currency": "CNY", "symbol": "600519"}
+        day = date.today()
+        service.record_trade(**key, trade_date=day - timedelta(days=4), side="buy", quantity=0.1, price=100)
+        service.record_corporate_action(
+            **key, effective_date=day - timedelta(days=3), action_type="split_adjustment", split_ratio=3,
+        )
+        service.record_trade(**key, trade_date=day - timedelta(days=2), side="sell", quantity=0.29999999, price=30)
+        service.record_corporate_action(
+            **key, effective_date=day - timedelta(days=1), action_type="split_adjustment", split_ratio=10,
+        )
+        # The old ledger already accepted the closing trade.
+        service.repo.add_trade(
+            **key, trade_date=day, trade_uid=None, side="sell", quantity=1e-7, price=3, fee=0, tax=0,
+        )
+        self._assert_closed_ledger(aid)
+        alert = evaluate_portfolio_risk_alert(PortfolioRiskAlert(
+            target_scope="portfolio_account", target=str(aid),
+            alert_type="portfolio_stop_loss", parameters={"mode": "breach"},
+        ))
+        self.assertFalse(alert["triggered"])
+
+    def _assert_closed_ledger(self, aid: int) -> None:
+        for method in ("fifo", "avg"):
+            for endpoint in ("snapshot", "risk"):
+                with self.subTest(method=method, endpoint=endpoint):
+                    response = self.client.get(
+                        f"/api/v1/portfolio/{endpoint}",
+                        params={"account_id": aid, "cost_method": method, "include_realtime": False},
+                    )
+                    self.assertEqual(response.status_code, 200, response.text)
+                    if endpoint == "snapshot":
+                        self.assertEqual(response.json()["accounts"][0]["positions"], [])
+                    else:
+                        self.assertEqual(response.json()["stop_loss"]["triggered_count"], 0)
+
+    def test_fifo_partial_sale_stop_loss_at_and_just_below_threshold(self) -> None:
+        service = PortfolioService()
+        aid = service.create_account(name="Fractional", broker="Demo", market="cn", base_currency="CNY")["id"]
+        day = date.today()
+        for side, quantity, price in [("buy", 4.1, 105), ("buy", 0.1, 95), ("sell", 4, 100)]:
+            service.record_trade(
+                account_id=aid, symbol="600519", trade_date=day, side=side,
+                quantity=quantity, price=price, fee=0, tax=0, market="cn", currency="CNY",
+            )
+        rule = PortfolioRiskAlert(
+            target_scope="portfolio_account", target=str(aid),
+            alert_type="portfolio_stop_loss", parameters={"mode": "breach"},
+        )
+        with patch.multiple(
+            Config.get_instance(),
+            portfolio_risk_stop_loss_alert_pct=10.0,
+            portfolio_risk_stop_loss_near_ratio=0.8,
+        ), patch(
+            "src.services.portfolio_risk_service.PortfolioRiskService._fetch_belong_boards", return_value=[]
+        ), patch.object(PortfolioService, "_fetch_realtime_position_price", return_value=(None, None)):
+            # Both remaining lots hold 0.1 shares. Both losses display as 10%, only one reaches it.
+            for close, expected in [(90.0, True), (90.0000000001, False)]:
+                self._save_close("600519", day, close)
+                with self.subTest(close=close, path="risk"):
+                    response = self.client.get(
+                        "/api/v1/portfolio/risk",
+                        params={"account_id": aid, "cost_method": "fifo", "include_realtime": False},
+                    )
+                    self.assertEqual(response.status_code, 200, response.text)
+                    stop = response.json()["stop_loss"]
+                    self.assertEqual(stop["near_count"], 1)
+                    self.assertEqual(stop["items"][0]["avg_cost"], 100.0)
+                    self.assertEqual(stop["items"][0]["loss_pct"], 10.0)
+                    self.assertEqual(stop["items"][0]["is_triggered"], expected)
+                    self.assertEqual(stop["triggered_count"], int(expected))
+                with self.subTest(close=close, path="breach"):
+                    alert = evaluate_portfolio_risk_alert(rule, portfolio_service=service)
+                    self.assertEqual(alert["triggered"], expected)
+
+    def test_risk_stop_loss_precision_at_breach(self) -> None:
+        day = date(2026, 1, 5)
+        account = self.client.post(
+            "/api/v1/portfolio/accounts",
+            json={"name": "Boundary", "market": "cn", "base_currency": "CNY"},
+        )
+        self.assertEqual(account.status_code, 200, account.text)
+        account_id = account.json()["id"]
+        for symbol, quantity, price in [
+            ("600519", 10, 10.10),
+            ("600520", 10, 10.10),
+            ("600521", 1.0000002, 10.09),
+            ("600521", 1, 10.11),
+        ]:
+            trade = self.client.post(
+                "/api/v1/portfolio/trades",
+                json={
+                    "account_id": account_id, "symbol": symbol, "trade_date": day.isoformat(),
+                    "side": "buy", "quantity": quantity, "price": price, "market": "cn", "currency": "CNY",
+                },
+            )
+            self.assertEqual(trade.status_code, 200, trade.text)
+        self._save_close("600519", day, 9.09)
+        self._save_close("600520", day, 9.0900000001)
+        self._save_close("600521", day, 9.09)
+        params = {"account_id": account_id, "as_of": day.isoformat(), "include_realtime": False}
+        snapshot = self.client.get("/api/v1/portfolio/snapshot", params=params)
+        self.assertEqual(snapshot.status_code, 200, snapshot.text)
+        for position in snapshot.json()["accounts"][0]["positions"]:
+            self.assertEqual(position["avg_cost"], 10.10)
+            self.assertEqual(position["last_price"], 9.09)
+        with patch.multiple(
+            Config.get_instance(),
+            portfolio_risk_stop_loss_alert_pct=10.0,
+            portfolio_risk_stop_loss_near_ratio=0.8,
+        ), patch("src.services.portfolio_risk_service.PortfolioRiskService._fetch_belong_boards", return_value=[]):
+            response = self.client.get("/api/v1/portfolio/risk", params=params)
+        self.assertEqual(response.status_code, 200, response.text)
+        stop_loss = response.json()["stop_loss"]
+        self.assertEqual(stop_loss["near_count"], 3)
+        items = {item["symbol"]: item for item in stop_loss["items"]}
+        for symbol, triggered in [("600519", True), ("600520", False), ("600521", False)]:
+            with self.subTest(symbol=symbol):
+                self.assertEqual(items[symbol]["loss_pct"], 10.0)
+                self.assertEqual(items[symbol]["is_triggered"], triggered)
+        self.assertEqual(stop_loss["triggered_count"], 1)
 
     def test_default_risk_hides_archived_account_snapshot_drawdown(self) -> None:
         create_resp = self.client.post(
@@ -1221,6 +1497,173 @@ class PortfolioApiTestCase(unittest.TestCase):
     def test_event_list_invalid_page_size_returns_422(self) -> None:
         resp = self.client.get("/api/v1/portfolio/trades", params={"page_size": 101})
         self.assertEqual(resp.status_code, 422)
+
+    def test_delete_and_reverse_split_oversell_return_409_and_keep_snapshot_healthy(self) -> None:
+        acc_resp = self.client.post(
+            "/api/v1/portfolio/accounts",
+            json={"name": "Timeline", "broker": "Demo", "market": "us", "base_currency": "USD"},
+        )
+        self.assertEqual(acc_resp.status_code, 200)
+        account_id = acc_resp.json()["id"]
+
+        buy_resp = self.client.post(
+            "/api/v1/portfolio/trades",
+            json={
+                "account_id": account_id,
+                "symbol": "AAPL",
+                "trade_date": "2026-01-02",
+                "side": "buy",
+                "quantity": 10,
+                "price": 100,
+                "fee": 0,
+                "tax": 0,
+                "market": "us",
+                "currency": "USD",
+            },
+        )
+        split_resp = self.client.post(
+            "/api/v1/portfolio/corporate-actions",
+            json={
+                "account_id": account_id,
+                "symbol": "AAPL",
+                "effective_date": "2026-01-05",
+                "action_type": "split_adjustment",
+                "market": "us",
+                "currency": "USD",
+                "split_ratio": 2.0,
+            },
+        )
+        sell_resp = self.client.post(
+            "/api/v1/portfolio/trades",
+            json={
+                "account_id": account_id,
+                "symbol": "AAPL",
+                "trade_date": "2026-01-10",
+                "side": "sell",
+                "quantity": 15,
+                "price": 60,
+                "fee": 0,
+                "tax": 0,
+                "market": "us",
+                "currency": "USD",
+            },
+        )
+        self.assertEqual(buy_resp.status_code, 200)
+        self.assertEqual(split_resp.status_code, 200)
+        self.assertEqual(sell_resp.status_code, 200)
+
+        del_buy = self.client.delete(f"/api/v1/portfolio/trades/{buy_resp.json()['id']}")
+        self.assertEqual(del_buy.status_code, 409)
+        self.assertEqual(del_buy.json().get("error"), "portfolio_oversell")
+
+        del_split = self.client.delete(f"/api/v1/portfolio/corporate-actions/{split_resp.json()['id']}")
+        self.assertEqual(del_split.status_code, 409)
+        self.assertEqual(del_split.json().get("error"), "portfolio_oversell")
+
+        rev_split = self.client.post(
+            "/api/v1/portfolio/corporate-actions",
+            json={
+                "account_id": account_id,
+                "symbol": "AAPL",
+                "effective_date": "2026-01-07",
+                "action_type": "split_adjustment",
+                "market": "us",
+                "currency": "USD",
+                "split_ratio": 0.25,
+            },
+        )
+        self.assertEqual(rev_split.status_code, 409)
+        self.assertEqual(rev_split.json().get("error"), "portfolio_oversell")
+
+        snap = self.client.get(
+            "/api/v1/portfolio/snapshot",
+            params={"account_id": account_id, "as_of": "2026-01-10"},
+        )
+        self.assertEqual(snap.status_code, 200)
+        self.assertEqual(snap.json()["accounts"][0]["positions"][0]["quantity"], 5.0)
+
+
+    def test_account_endpoints_expose_stable_ledger_scope_that_changes_for_backup_clone(self) -> None:
+        create_resp = self.client.post(
+            "/api/v1/portfolio/accounts",
+            json={"name": "Primary", "broker": "IBKR", "market": "us", "base_currency": "USD"},
+        )
+        self.assertEqual(create_resp.status_code, 200)
+        created = create_resp.json()
+        self.assertTrue(created.get("ledger_scope"))
+
+        list_resp = self.client.get("/api/v1/portfolio/accounts")
+        self.assertEqual(list_resp.status_code, 200)
+        listed = list_resp.json()["accounts"][0]
+        self.assertEqual(listed["ledger_scope"], created["ledger_scope"])
+
+        update_resp = self.client.put(
+            f"/api/v1/portfolio/accounts/{created['id']}",
+            json={"broker": "Schwab"},
+        )
+        self.assertEqual(update_resp.status_code, 200)
+        self.assertEqual(update_resp.json()["ledger_scope"], created["ledger_scope"])
+
+        trade_resp = self.client.post(
+            "/api/v1/portfolio/trades",
+            json={
+                "account_id": created["id"],
+                "symbol": "AAPL",
+                "trade_date": "2026-01-02",
+                "side": "buy",
+                "quantity": 10,
+                "price": 185.0,
+            },
+        )
+        self.assertEqual(trade_resp.status_code, 200)
+        post_trade_scope = trade_resp.json()["ledger_scope"]
+        self.assertTrue(post_trade_scope)
+        self.assertNotEqual(post_trade_scope, created["ledger_scope"])
+
+        after_trade_list = self.client.get("/api/v1/portfolio/accounts").json()["accounts"][0]
+        self.assertEqual(after_trade_list["ledger_scope"], post_trade_scope)
+        self.assertIn(created["ledger_scope"], after_trade_list["previous_ledger_scopes"])
+
+        # Pointing the API to a backup clone rotates ledger_scope and clears previous_ledger_scopes.
+        clone_db = self.data_dir / "portfolio_api_clone.db"
+        DatabaseManager.reset_instance()
+        shutil.copyfile(self.db_path, clone_db)
+        os.environ["DATABASE_PATH"] = str(clone_db)
+        Config.reset_instance()
+        DatabaseManager.reset_instance()
+
+        clone_list_resp = self.client.get("/api/v1/portfolio/accounts")
+        self.assertEqual(clone_list_resp.status_code, 200)
+        clone_account = clone_list_resp.json()["accounts"][0]
+        self.assertEqual(clone_account["id"], created["id"])
+        self.assertEqual(clone_account["created_at"], created["created_at"])
+        self.assertNotEqual(clone_account["ledger_scope"], created["ledger_scope"])
+        self.assertNotEqual(clone_account["ledger_scope"], post_trade_scope)
+        self.assertEqual(clone_account["previous_ledger_scopes"], [])
+
+        # Overwriting the original DB file in-place (preserving inode) with an
+        # independently mutated legacy backup also rotates ledger_scope and clears lineage.
+        os.environ["DATABASE_PATH"] = str(self.db_path)
+        Config.reset_instance()
+        DatabaseManager.reset_instance()
+        legacy_backup = self.data_dir / "portfolio_api_legacy_backup.db"
+        shutil.copyfile(self.db_path, legacy_backup)
+        with closing(sqlite3.connect(legacy_backup)) as conn:
+            conn.execute(
+                "UPDATE portfolio_trades SET quantity = 99.0 WHERE account_id = ?",
+                (created["id"],),
+            )
+            conn.commit()
+        ino_before = os.stat(self.db_path).st_ino
+        shutil.copyfile(legacy_backup, self.db_path)
+        self.assertEqual(os.stat(self.db_path).st_ino, ino_before)
+        DatabaseManager.reset_instance()
+
+        overwritten_account = self.client.get("/api/v1/portfolio/accounts").json()["accounts"][0]
+        self.assertNotEqual(overwritten_account["ledger_scope"], created["ledger_scope"])
+        self.assertNotEqual(overwritten_account["ledger_scope"], post_trade_scope)
+        self.assertEqual(overwritten_account["previous_ledger_scopes"], [])
+
 
 
 if __name__ == "__main__":

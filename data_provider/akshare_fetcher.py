@@ -50,7 +50,7 @@ from src.services.stock_list_parser import ParseStatus, parse_analysis_target
 from .base import BaseFetcher, DataFetchError, RateLimitError, STANDARD_COLUMNS, is_bse_code, is_st_stock, is_kc_cy_stock, normalize_stock_code
 from .board_rankings import BOARD_MOVERS_SAMPLE_SOURCE, is_broad_hotspot_board
 from .realtime_types import (
-    UnifiedRealtimeQuote, ChipDistribution, RealtimeSource,
+    UnifiedRealtimeQuote, ChipDistribution, RealtimeSource, chip_unavailable, chip_error_code,
     get_realtime_circuit_breaker, get_chip_circuit_breaker,
     safe_float, safe_int  # 使用统一的类型转换函数
 )
@@ -587,17 +587,22 @@ class AkshareFetcher(BaseFetcher):
             .drop(columns="_index_sort_date")
             .reset_index(drop=True)
         )
+        from .base import derive_pct_chg_with_missing_dates
+
+        pct_chg_missing_dates: frozenset[str] = frozenset()
         if "pct_chg" not in result.columns:
-            close = pd.to_numeric(result["close"], errors="coerce")
-            pct_chg = close.pct_change(fill_method=None) * 100
-            pct_chg = pct_chg.replace(
-                [float("inf"), float("-inf")], float("nan")
+            raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+                result.get("date"),
+                result["close"],
             )
+            pct_chg = raw_pct_chg.copy()
             if not pct_chg.empty and pd.isna(pct_chg.iloc[0]):
                 pct_chg.iloc[0] = 0.0
             result["pct_chg"] = pct_chg
         if "amount" not in result.columns:
             result["amount"] = pd.NA
+        if pct_chg_missing_dates:
+            result.attrs["pct_chg_missing_dates"] = pct_chg_missing_dates
         return result
     
     def _fetch_stock_data(self, stock_code: str, start_date: str, end_date: str) -> pd.DataFrame:
@@ -718,8 +723,17 @@ class AkshareFetcher(BaseFetcher):
 
                 # 计算涨跌幅（新浪接口可能不返回）
                 if '收盘' in df.columns:
-                    df['涨跌幅'] = df['收盘'].pct_change() * 100
-                    df['涨跌幅'] = df['涨跌幅'].fillna(0)
+                    from .base import derive_pct_chg_with_missing_dates
+
+                    if '日期' in df.columns:
+                        df = df.sort_values('日期', ascending=True).reset_index(drop=True)
+                    raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+                        df.get('日期'),
+                        df['收盘'],
+                    )
+                    df['涨跌幅'] = raw_pct_chg.fillna(0)
+                    if pct_chg_missing_dates:
+                        df.attrs['pct_chg_missing_dates'] = pct_chg_missing_dates
 
                 return df
             return pd.DataFrame()
@@ -764,8 +778,17 @@ class AkshareFetcher(BaseFetcher):
                 if 'pct_chg' in df.columns:
                     df = df.rename(columns={'pct_chg': '涨跌幅'})
                 elif '收盘' in df.columns:
-                    df['涨跌幅'] = df['收盘'].pct_change() * 100
-                    df['涨跌幅'] = df['涨跌幅'].fillna(0)
+                    from .base import derive_pct_chg_with_missing_dates
+
+                    if '日期' in df.columns:
+                        df = df.sort_values('日期', ascending=True).reset_index(drop=True)
+                    raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+                        df.get('日期'),
+                        df['收盘'],
+                    )
+                    df['涨跌幅'] = raw_pct_chg.fillna(0)
+                    if pct_chg_missing_dates:
+                        df.attrs['pct_chg_missing_dates'] = pct_chg_missing_dates
 
                 return df
             return pd.DataFrame()
@@ -918,14 +941,24 @@ class AkshareFetcher(BaseFetcher):
                 
                 # 计算涨跌幅（美股接口不直接返回）
                 if '收盘' in df.columns:
-                    df['涨跌幅'] = df['收盘'].pct_change() * 100
-                    df['涨跌幅'] = df['涨跌幅'].fillna(0)
+                    from .base import derive_pct_chg_with_missing_dates
+
+                    if '日期' in df.columns:
+                        df = df.sort_values('日期', ascending=True).reset_index(drop=True)
+                    raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+                        df.get('日期'),
+                        df['收盘'],
+                    )
+                    df['涨跌幅'] = raw_pct_chg.fillna(0)
+                    if pct_chg_missing_dates:
+                        df.attrs['pct_chg_missing_dates'] = pct_chg_missing_dates
                 
                 # 估算成交额（美股接口不返回）
                 if '成交量' in df.columns and '收盘' in df.columns:
                     df['成交额'] = df['成交量'] * df['收盘']
                 else:
                     df['成交额'] = 0
+                    df.attrs['amount_unavailable'] = True
                 
                 return df
             else:
@@ -1024,6 +1057,7 @@ class AkshareFetcher(BaseFetcher):
         需要映射到标准列名：
         date, open, high, low, close, volume, amount, pct_chg
         """
+        inherited_attrs = dict(getattr(df, 'attrs', {}))
         df = df.copy()
         
         # 列名映射（Akshare 中文列名 -> 标准英文列名）
@@ -1048,6 +1082,8 @@ class AkshareFetcher(BaseFetcher):
         keep_cols = ['code'] + STANDARD_COLUMNS
         existing_cols = [col for col in keep_cols if col in df.columns]
         df = df[existing_cols]
+        if inherited_attrs:
+            df.attrs.update(inherited_attrs)
         
         return df
 
@@ -1906,17 +1942,17 @@ class AkshareFetcher(BaseFetcher):
         # 美股没有筹码分布数据（Akshare 不支持）
         if _is_us_code(stock_code):
             logger.debug(f"[API Skip] {stock_code} is a US stock, no chip distribution data")
-            return None
+            return chip_unavailable('Unsupported')
 
         # 港股没有筹码分布数据（stock_cyq_em 是 A 股专属接口）
         if _is_hk_code(stock_code):
             logger.debug(f"[API Skip] {stock_code} is an HK stock, no chip distribution data")
-            return None
+            return chip_unavailable('Unsupported')
 
         # ETF/指数没有筹码分布数据
         if _is_etf_code(stock_code):
             logger.debug(f"[API Skip] {stock_code} is an ETF/index, no chip distribution data")
-            return None
+            return chip_unavailable('Unsupported')
         
         try:
             # 防封禁策略
@@ -1938,9 +1974,18 @@ class AkshareFetcher(BaseFetcher):
             logger.info(f"[API Response] ak.stock_cyq_em succeeded: {len(df)} days, elapsed {api_elapsed:.2f}s")
             logger.debug(f"[API Response] Chip distribution columns: {list(df.columns)}")
             
-            # 取最新一天的数据
+            from src.services.history_loader import get_frozen_target_date
+            from .realtime_types import chip_session_date
+
+            target_date = get_frozen_target_date()
+            if target_date is not None:
+                if '日期' not in df:
+                    return chip_unavailable("ChipDateMismatch")
+                df = df[df['日期'].map(chip_session_date) == target_date]
+                if df.empty:
+                    return chip_unavailable("ChipDateMismatch")
             latest = df.iloc[-1]
-            
+
             # 使用 realtime_types.py 中的统一转换函数
             chip = ChipDistribution(
                 code=stock_code,
@@ -1955,6 +2000,8 @@ class AkshareFetcher(BaseFetcher):
                 concentration_70=safe_float(latest.get('70集中度')),
             )
             
+            if None in (chip.avg_cost, chip.profit_ratio, chip.concentration_90, chip.concentration_70):
+                return chip_unavailable("empty")
             logger.info(
                 f"[Chip Distribution] {stock_code} date={chip.date}: profit_ratio={chip.profit_ratio:.1%}, "
                 f"avg_cost={chip.avg_cost}, 90%_concentration={chip.concentration_90:.2%}, "
@@ -1963,8 +2010,9 @@ class AkshareFetcher(BaseFetcher):
             return chip
             
         except Exception as e:
-            logger.error(f"[API Error] Failed to fetch chip distribution for {stock_code}: {e}")
-            return None
+            reason = chip_error_code(e)
+            logger.warning("Chip distribution failed for %s (%s)", stock_code, reason)
+            return chip_unavailable(reason)
     
     def get_enhanced_data(self, stock_code: str, days: int = 60) -> Dict[str, Any]:
         """

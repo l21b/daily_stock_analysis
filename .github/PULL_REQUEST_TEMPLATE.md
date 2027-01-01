@@ -72,6 +72,9 @@ For English contributors: please fill in English.
 
 ## AI Usage & Human Review
 
+请在提交前完成真人核验并勾选下方必填项。面向 `main` 的 PR（含草稿）缺少有效声明时，复查后会直接关闭。补齐后可重开。仅 ZhuLinsen 本人创建的 PR 豁免。
+Review the diff yourself and check the required box before submitting. Checks close PRs targeting `main` (including drafts) immediately if the declaration is missing or invalid. You can reopen after completing it. Only PRs opened by ZhuLinsen are exempt.
+
 <!-- 参考 docs/CONTRIBUTING.md / docs/CONTRIBUTING_EN.md：欢迎 AI 辅助，但须由真人逐行核验，不接受未经人工审查的纯 AI 自动提交或商业推广 PR。 -->
 
 - [ ] 未使用 AI / No AI assistance used
@@ -84,4 +87,4 @@ For English contributors: please fill in English.
 - [ ] 已说明行为变化与配置/API/UI/报告/通知影响面
 - [ ] 已提供可复现的验证命令与当前 Head CI 结论（外部接口/券商格式/UI 改动已做真实样本或真实运行验证，未验证项已注明）
 - [ ] 若修改报告/通知/Web UI，已附截图或可复现替代可视证据，且未将临时截图提交入库
-- [ ] 若涉及用户可见变更，已同步相关 `docs/*.md`
+- [ ] 若涉及用户可见契约、配置项或部署步骤变更，已同步相关文档（常规小 bugfix 无需修改 `docs/full-guide.md`）

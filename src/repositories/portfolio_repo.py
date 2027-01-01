@@ -7,13 +7,16 @@ Provides DB access helpers for portfolio account/events/snapshot tables.
 from __future__ import annotations
 
 import logging
+import math
 from contextlib import contextmanager
 from datetime import date, datetime
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
-from sqlalchemy import and_, delete, desc, func, select
+from sqlalchemy import and_, case, delete, desc, func, or_, select, update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError, OperationalError
 
+from src.core.trading_calendar import was_cached_before_close
 from src.storage import (
     DatabaseManager,
     PortfolioAccount,
@@ -26,6 +29,8 @@ from src.storage import (
     PortfolioTrade,
     StockDaily,
 )
+
+from src.repositories._write_tx import run_repo_write
 
 logger = logging.getLogger(__name__)
 
@@ -42,11 +47,65 @@ class PortfolioBusyError(Exception):
     """Raised when SQLite write serialization cannot acquire the ledger lock."""
 
 
+class FxQuoteChanged(PortfolioBusyError):
+    """A replay raced with a committed FX change and must be retried."""
+
+
+class SnapshotBasis(NamedTuple):
+    """Price-bearing row observed before replay. An empty basis expects no row."""
+
+    row_id: Optional[int] = None
+    payload: Optional[str] = None
+
+
+class SnapshotChanged(PortfolioBusyError):
+    """The snapshot used for a drawdown replay changed before the write."""
+
+
 class PortfolioRepository:
     """DB access layer for portfolio P0 domain."""
 
     def __init__(self, db_manager: Optional[DatabaseManager] = None):
         self.db = db_manager or DatabaseManager.get_instance()
+
+    def get_ledger_scope_info(self) -> Tuple[Optional[str], List[str]]:
+        """Return (current_ledger_scope, verified_ancestor_scopes) for portfolio accounts."""
+        info_getter = getattr(self.db, "get_ledger_scope_info", None)
+        if callable(info_getter):
+            raw = info_getter()
+            if isinstance(raw, tuple) and len(raw) == 2:
+                scope, ancestors = raw
+                clean_scope = scope.strip() if isinstance(scope, str) and scope.strip() else None
+                clean_ancestors = (
+                    [item.strip() for item in ancestors if isinstance(item, str) and item.strip()]
+                    if isinstance(ancestors, list)
+                    else []
+                )
+                return clean_scope, clean_ancestors
+        getter = getattr(self.db, "get_database_fingerprint", None)
+        if callable(getter):
+            value = getter()
+            if isinstance(value, str) and value.strip():
+                return value.strip(), []
+        return None, []
+
+    def get_ledger_scope(self) -> Optional[str]:
+        """Return the opaque database-level identity scope for portfolio accounts."""
+        scope, _ = self.get_ledger_scope_info()
+        return scope
+
+    def _begin_ledger_mutation_in_session(self, session: Any) -> Any:
+        begin_fn = getattr(self.db, "begin_portfolio_ledger_mutation_in_session", None)
+        if callable(begin_fn):
+            return begin_fn(session)
+        return None
+
+    def _finish_ledger_mutation_in_session(self, session: Any, pre_state: Any) -> None:
+        if pre_state is None:
+            return
+        finish_fn = getattr(self.db, "finish_portfolio_ledger_mutation_in_session", None)
+        if callable(finish_fn):
+            finish_fn(session, pre_state)
 
     # ------------------------------------------------------------------
     # Account CRUD
@@ -61,6 +120,9 @@ class PortfolioRepository:
         owner_id: Optional[str] = None,
     ) -> PortfolioAccount:
         with self.db.get_session() as session:
+            if getattr(self.db, "_is_sqlite_engine", False):
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            pre_state = self._begin_ledger_mutation_in_session(session)
             row = PortfolioAccount(
                 owner_id=owner_id,
                 name=name,
@@ -70,6 +132,8 @@ class PortfolioRepository:
                 is_active=True,
             )
             session.add(row)
+            session.flush()
+            self._finish_ledger_mutation_in_session(session, pre_state)
             session.commit()
             session.refresh(row)
             return row
@@ -106,27 +170,39 @@ class PortfolioRepository:
 
     def update_account(self, account_id: int, fields: Dict[str, Any]) -> Optional[PortfolioAccount]:
         with self.db.get_session() as session:
+            if getattr(self.db, "_is_sqlite_engine", False):
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            pre_state = self._begin_ledger_mutation_in_session(session)
             row = session.execute(
                 select(PortfolioAccount).where(PortfolioAccount.id == account_id).limit(1)
             ).scalar_one_or_none()
             if row is None:
+                session.rollback()
                 return None
             for key, value in fields.items():
                 setattr(row, key, value)
             row.updated_at = datetime.now()
+            session.flush()
+            self._finish_ledger_mutation_in_session(session, pre_state)
             session.commit()
             session.refresh(row)
             return row
 
     def deactivate_account(self, account_id: int) -> bool:
         with self.db.get_session() as session:
+            if getattr(self.db, "_is_sqlite_engine", False):
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            pre_state = self._begin_ledger_mutation_in_session(session)
             row = session.execute(
                 select(PortfolioAccount).where(PortfolioAccount.id == account_id).limit(1)
             ).scalar_one_or_none()
             if row is None:
+                session.rollback()
                 return False
             row.is_active = False
             row.updated_at = datetime.now()
+            session.flush()
+            self._finish_ledger_mutation_in_session(session, pre_state)
             session.commit()
             return True
 
@@ -145,7 +221,10 @@ class PortfolioRepository:
             raise
 
         try:
+            pre_state = self._begin_ledger_mutation_in_session(session)
             yield session
+            session.flush()
+            self._finish_ledger_mutation_in_session(session, pre_state)
             session.commit()
         except OperationalError as exc:
             session.rollback()
@@ -432,6 +511,18 @@ class PortfolioRepository:
         session.flush()
         session.refresh(row)
         return row
+
+    def get_trade_in_session(self, *, session: Any, trade_id: int) -> Optional[PortfolioTrade]:
+        return session.execute(
+            select(PortfolioTrade).where(PortfolioTrade.id == trade_id).limit(1)
+        ).scalar_one_or_none()
+
+    def get_corporate_action_in_session(
+        self, *, session: Any, action_id: int
+    ) -> Optional[PortfolioCorporateAction]:
+        return session.execute(
+            select(PortfolioCorporateAction).where(PortfolioCorporateAction.id == action_id).limit(1)
+        ).scalar_one_or_none()
 
     def delete_trade_in_session(self, *, session: Any, trade_id: int) -> bool:
         row = session.execute(
@@ -728,22 +819,27 @@ class PortfolioRepository:
         close = self.get_latest_close_with_date(symbol=symbol, as_of=as_of)
         return close[0] if close is not None else None
 
-    def get_latest_close_with_date(self, symbol: str, as_of: date) -> Optional[Tuple[float, date]]:
+    def get_latest_close_with_date(
+        self, symbol: str, as_of: date, *, market: Optional[str] = None, completed: Optional[date] = None,
+    ) -> Optional[Tuple[float, date]]:
+        # A later session may only have a partial bar. Stream candidates in
+        # reverse date order so a gap never hides the last usable close.
         with self.db.get_session() as session:
-            row = session.execute(
-                select(StockDaily)
-                .where(
-                    and_(
-                        StockDaily.code == symbol,
-                        StockDaily.date <= as_of,
-                    )
-                )
+            rows = session.execute(
+                select(StockDaily.close, StockDaily.date, StockDaily.updated_at)
+                .where(StockDaily.code == symbol, StockDaily.date <= as_of, StockDaily.close > 0)
                 .order_by(desc(StockDaily.date))
-                .limit(1)
-            ).scalar_one_or_none()
-            if row is None or row.close is None:
-                return None
-            return float(row.close), row.date
+                .execution_options(yield_per=8)
+            )
+            for price, day, updated_at in rows:
+                # Preserve same-day valuation before close. Once a session has
+                # ended, its intraday cache cannot stand in for the final bar.
+                if completed is not None and day <= completed and was_cached_before_close(
+                    symbol, day, updated_at, market=market,
+                ):
+                    continue
+                return float(price), day
+            return None
 
     def save_fx_rate(
         self,
@@ -754,34 +850,129 @@ class PortfolioRepository:
         rate: float,
         source: str = "manual",
         is_stale: bool = False,
+        preserve_valid: bool = False,
     ) -> None:
+        def _write(session: Any) -> None:
+            self._write_fx_rate(
+                session, from_currency, to_currency, rate_date, rate, source, is_stale, preserve_valid=preserve_valid,
+            )
+
+        run_repo_write(self.db, "save_portfolio_fx_rate", _write)
+
+    def save_fx_history(
+        self, from_currency: str, to_currency: str, requested: date, quotes: Dict[date, float],
+        *, fetch_started_at: Optional[datetime] = None,
+    ) -> bool:
+        """Commit the batch and report whether the requested day was actually saved."""
+        saved_requested = False
         with self.db.get_session() as session:
-            existing = session.execute(
-                select(PortfolioFxRate).where(
-                    and_(
-                        PortfolioFxRate.from_currency == from_currency,
-                        PortfolioFxRate.to_currency == to_currency,
-                        PortfolioFxRate.rate_date == rate_date,
-                    )
-                ).limit(1)
-            ).scalar_one_or_none()
-            if existing is None:
-                session.add(
-                    PortfolioFxRate(
-                        from_currency=from_currency,
-                        to_currency=to_currency,
-                        rate_date=rate_date,
-                        rate=rate,
-                        source=source,
-                        is_stale=is_stale,
-                    )
+            for day, rate in quotes.items():
+                saved = self._write_fx_rate(
+                    session, from_currency, to_currency, day, rate, "yfinance_dated", False,
+                    preserve_valid=day < requested, fetch_started_at=fetch_started_at,
                 )
-            else:
-                existing.rate = rate
-                existing.source = source
-                existing.is_stale = is_stale
-                existing.updated_at = datetime.now()
+                if day == requested:
+                    saved_requested = saved
+
+            # Legacy online rows used the request date. Only reconsider the
+            # exact day requested when this response contains an earlier quote.
+            # A gap elsewhere in the batch says nothing about that day's rate.
+            if quotes and max(quotes) < requested and requested.weekday() < 5:
+                fx = PortfolioFxRate
+                started = fetch_started_at or datetime.now()
+                session.execute(
+                    update(fx).where(
+                        fx.from_currency == from_currency, fx.to_currency == to_currency,
+                        fx.rate_date == requested, fx.source == "yfinance",
+                        fx.is_stale.is_(False), fx.updated_at < started,
+                    ).values(is_stale=True, updated_at=started)
+                )
             session.commit()
+        return saved_requested
+
+    @staticmethod
+    def _write_fx_rate(
+        session: Any, from_currency: str, to_currency: str, rate_date: date, rate: float,
+        source: str, is_stale: bool, *, preserve_valid: bool, fetch_started_at: Optional[datetime] = None,
+    ) -> bool:
+        # Check the committed row at write time, including a concurrent insert.
+        fx = PortfolioFxRate
+        # Order provider observations by request start, independent of completion
+        # order. A same-value confirmation also advances this version.
+        values = dict(rate=rate, source=source, is_stale=is_stale, updated_at=fetch_started_at or datetime.now())
+        statement = sqlite_insert(fx).values(
+            from_currency=from_currency, to_currency=to_currency, rate_date=rate_date, **values,
+        )
+        replaceable = or_(fx.is_stale.is_(True), fx.rate <= 0, fx.rate >= math.inf)
+        if source == "yfinance_dated":
+            # A daily label confirms the date, not that the intraday Close was final.
+            replaceable = or_(replaceable, fx.source.in_(("yfinance", "yfinance_dated")))
+        # Apply the same ordering to the requested day and every backfill.
+        if fetch_started_at is not None:
+            allowed = fx.updated_at < fetch_started_at
+        else:
+            allowed = or_(fx.rate != rate, fx.is_stale != is_stale, fx.source != source)
+        if preserve_valid:
+            allowed = and_(allowed, replaceable)
+        statement = statement.on_conflict_do_update(
+            index_elements=[fx.from_currency, fx.to_currency, fx.rate_date],
+            set_=values, where=allowed,
+        )
+        return session.execute(statement).rowcount == 1
+
+    @staticmethod
+    def _fx_unreliable():
+        # Weekend labels on legacy online rows cannot establish a fresh quote,
+        # even before the user explicitly refreshes that date.
+        fx = PortfolioFxRate
+        return or_(
+            fx.is_stale.is_(True),
+            and_(fx.source == "yfinance", func.strftime("%w", fx.rate_date).in_(("0", "6"))),
+        )
+
+    @contextmanager
+    def drawdown_read_session(self):
+        # Python's SQLite driver does not implicitly begin a transaction on SELECT.
+        with self.db.get_session() as session:
+            session.connection().exec_driver_sql("BEGIN")
+            yield session
+
+    def get_best_fx_quote(
+        self, from_currency: str, to_currency: str, as_of: date, *, session: Any = None,
+    ) -> Optional[Tuple[float, bool, str, date]]:
+        """Select direct and inverse quotes in one consistent database read."""
+        if session is None:
+            with self.db.get_session() as local:
+                return self.get_best_fx_quote(from_currency, to_currency, as_of, session=local)
+        fx = PortfolioFxRate
+        direct = and_(fx.from_currency == from_currency, fx.to_currency == to_currency)
+        inverse = and_(fx.from_currency == to_currency, fx.to_currency == from_currency)
+        unreliable = self._fx_unreliable()
+        # Among same-day online quotes prefer a dated observation, then the
+        # newest confirmation, regardless of direction. Keep manual rates
+        # ahead of online data and use direct conversion to break ties.
+        online = fx.source.in_(("yfinance", "yfinance_dated"))
+        confirmed_at = case((fx.source == "yfinance_dated", fx.updated_at))
+        row = session.execute(
+            select(fx.rate, unreliable.label("is_stale"), fx.from_currency, fx.rate_date)
+            .where(or_(direct, inverse), fx.rate_date <= as_of, fx.rate > 0, fx.rate < math.inf)
+            .order_by(unreliable.asc(), fx.rate_date.desc(), online.asc(), confirmed_at.desc(), direct.desc())
+            .limit(1)
+        ).first()
+        if row is None:
+            return None
+        method = "direct_rate" if row.from_currency == from_currency else "inverse_rate"
+        return float(row.rate), bool(row.is_stale), method, row.rate_date
+
+    def _verify_snapshot_quotes(self, session: Any, quotes: Optional[dict]) -> None:
+        if not quotes:
+            return
+        # Flush first: SQLite now holds the write lock until commit. A concurrent
+        # refresh either precedes this check or is visible on the next risk read.
+        session.flush()
+        for key, expected in quotes.items():
+            if self.get_best_fx_quote(*key, session=session) != expected:
+                raise FxQuoteChanged("FX changed during portfolio replay")
 
     def get_latest_fx_rate(
         self,
@@ -798,9 +989,11 @@ class PortfolioRepository:
                         PortfolioFxRate.from_currency == from_currency,
                         PortfolioFxRate.to_currency == to_currency,
                         PortfolioFxRate.rate_date <= as_of,
+                        PortfolioFxRate.rate > 0,
+                        PortfolioFxRate.rate < math.inf,
                     )
                 )
-                .order_by(desc(PortfolioFxRate.rate_date))
+                .order_by(self._fx_unreliable().asc(), desc(PortfolioFxRate.rate_date))
                 .limit(1)
             ).scalar_one_or_none()
             return row
@@ -812,37 +1005,42 @@ class PortfolioRepository:
         cost_method: str,
         account_id: Optional[int] = None,
         lookback_days: int = 180,
+        session: Any = None,
     ) -> List[PortfolioDailySnapshot]:
         """Load snapshot rows in ascending date order for risk monitoring."""
-        with self.db.get_session() as session:
-            query = (
-                select(PortfolioDailySnapshot)
-                .join(
-                    PortfolioAccount,
-                    PortfolioAccount.id == PortfolioDailySnapshot.account_id,
+        if session is None:
+            with self.db.get_session() as local:
+                return self.list_daily_snapshots_for_risk(
+                    as_of=as_of, cost_method=cost_method, account_id=account_id,
+                    lookback_days=lookback_days, session=local,
                 )
-                .where(
-                    and_(
-                        PortfolioDailySnapshot.snapshot_date <= as_of,
-                        PortfolioDailySnapshot.cost_method == cost_method,
-                        PortfolioAccount.is_active.is_(True),
-                    )
+        query = (
+            select(PortfolioDailySnapshot)
+            .join(
+                PortfolioAccount,
+                PortfolioAccount.id == PortfolioDailySnapshot.account_id,
+            )
+            .where(
+                and_(
+                    PortfolioDailySnapshot.snapshot_date <= as_of,
+                    PortfolioDailySnapshot.cost_method == cost_method,
+                    PortfolioAccount.is_active.is_(True),
                 )
             )
-            if account_id is not None:
-                query = query.where(PortfolioDailySnapshot.account_id == account_id)
-            rows = session.execute(
-                query.order_by(
-                    PortfolioDailySnapshot.snapshot_date.asc(),
-                    PortfolioDailySnapshot.account_id.asc(),
-                )
-            ).scalars().all()
-            if lookback_days <= 0:
-                return list(rows)
-            # Keep only the latest N calendar days window for risk calculations.
-            cutoff_ordinal = as_of.toordinal() - lookback_days
-            return [row for row in rows if row.snapshot_date.toordinal() >= cutoff_ordinal]
-
+        )
+        if account_id is not None:
+            query = query.where(PortfolioDailySnapshot.account_id == account_id)
+        rows = session.execute(
+            query.order_by(
+                PortfolioDailySnapshot.snapshot_date.asc(),
+                PortfolioDailySnapshot.account_id.asc(),
+            )
+        ).scalars().all()
+        if lookback_days <= 0:
+            return list(rows)
+        # Keep only the latest N calendar days window for risk calculations.
+        cutoff_ordinal = as_of.toordinal() - lookback_days
+        return [row for row in rows if row.snapshot_date.toordinal() >= cutoff_ordinal]
     def list_cached_position_identities(
         self,
         *,
@@ -993,6 +1191,32 @@ class PortfolioRepository:
             )
         return exc
 
+    @staticmethod
+    def _write_daily_snapshot(
+        session, *, account_id: int, snapshot_date: date, cost_method: str,
+        expected_snapshot: Optional[SnapshotBasis] = None, **values,
+    ) -> None:
+        snapshot = PortfolioDailySnapshot
+        key = dict(account_id=account_id, snapshot_date=snapshot_date, cost_method=cost_method)
+        changes = {**values, "updated_at": datetime.now()}
+        if expected_snapshot is None:
+            # Normal valuation supplies its own observations.
+            statement = sqlite_insert(snapshot).values(**key, **values)
+            session.execute(statement.on_conflict_do_update(index_elements=list(key), set_=changes))
+            return
+
+        # A risk backfill must still see the row (or absence) it read. Compare
+        # the full payload including prices, not just the FX inputs or clock.
+        row_id, payload = expected_snapshot
+        if row_id is None:
+            statement = sqlite_insert(snapshot).values(**key, **values).on_conflict_do_nothing(
+                index_elements=list(key),
+            )
+        else:
+            statement = update(snapshot).filter_by(**key, id=row_id, payload=payload).values(**changes)
+        if session.execute(statement).rowcount != 1:
+            raise SnapshotChanged("Daily snapshot changed during risk backfill")
+
     def upsert_daily_snapshot(
         self,
         *,
@@ -1009,48 +1233,18 @@ class PortfolioRepository:
         tax_total: float,
         fx_stale: bool,
         payload: str,
+        fx_quotes: Optional[dict] = None,
+        expected_snapshot: Optional[SnapshotBasis] = None,
     ) -> None:
         with self.db.get_session() as session:
-            existing = session.execute(
-                select(PortfolioDailySnapshot).where(
-                    and_(
-                        PortfolioDailySnapshot.account_id == account_id,
-                        PortfolioDailySnapshot.snapshot_date == snapshot_date,
-                        PortfolioDailySnapshot.cost_method == cost_method,
-                    )
-                ).limit(1)
-            ).scalar_one_or_none()
-
-            if existing is None:
-                session.add(
-                    PortfolioDailySnapshot(
-                        account_id=account_id,
-                        snapshot_date=snapshot_date,
-                        cost_method=cost_method,
-                        base_currency=base_currency,
-                        total_cash=total_cash,
-                        total_market_value=total_market_value,
-                        total_equity=total_equity,
-                        unrealized_pnl=unrealized_pnl,
-                        realized_pnl=realized_pnl,
-                        fee_total=fee_total,
-                        tax_total=tax_total,
-                        fx_stale=fx_stale,
-                        payload=payload,
-                    )
-                )
-            else:
-                existing.base_currency = base_currency
-                existing.total_cash = total_cash
-                existing.total_market_value = total_market_value
-                existing.total_equity = total_equity
-                existing.unrealized_pnl = unrealized_pnl
-                existing.realized_pnl = realized_pnl
-                existing.fee_total = fee_total
-                existing.tax_total = tax_total
-                existing.fx_stale = fx_stale
-                existing.payload = payload
-                existing.updated_at = datetime.now()
+            self._write_daily_snapshot(
+                session, expected_snapshot=expected_snapshot,
+                account_id=account_id, snapshot_date=snapshot_date, cost_method=cost_method,
+                base_currency=base_currency, total_cash=total_cash, total_market_value=total_market_value,
+                total_equity=total_equity, unrealized_pnl=unrealized_pnl, realized_pnl=realized_pnl,
+                fee_total=fee_total, tax_total=tax_total, fx_stale=fx_stale, payload=payload,
+            )
+            self._verify_snapshot_quotes(session, fx_quotes)
             session.commit()
 
     def replace_positions_lots_and_snapshot(
@@ -1069,6 +1263,7 @@ class PortfolioRepository:
         tax_total: float,
         fx_stale: bool,
         payload: str,
+        fx_quotes: Optional[dict] = None,
         positions: Iterable[Dict[str, Any]],
         lots: Iterable[Dict[str, Any]],
         valuation_currency: str,
@@ -1125,45 +1320,11 @@ class PortfolioRepository:
                     )
                 )
 
-            existing = session.execute(
-                select(PortfolioDailySnapshot).where(
-                    and_(
-                        PortfolioDailySnapshot.account_id == account_id,
-                        PortfolioDailySnapshot.snapshot_date == snapshot_date,
-                        PortfolioDailySnapshot.cost_method == cost_method,
-                    )
-                ).limit(1)
-            ).scalar_one_or_none()
-
-            if existing is None:
-                session.add(
-                    PortfolioDailySnapshot(
-                        account_id=account_id,
-                        snapshot_date=snapshot_date,
-                        cost_method=cost_method,
-                        base_currency=base_currency,
-                        total_cash=total_cash,
-                        total_market_value=total_market_value,
-                        total_equity=total_equity,
-                        unrealized_pnl=unrealized_pnl,
-                        realized_pnl=realized_pnl,
-                        fee_total=fee_total,
-                        tax_total=tax_total,
-                        fx_stale=fx_stale,
-                        payload=payload,
-                    )
-                )
-            else:
-                existing.base_currency = base_currency
-                existing.total_cash = total_cash
-                existing.total_market_value = total_market_value
-                existing.total_equity = total_equity
-                existing.unrealized_pnl = unrealized_pnl
-                existing.realized_pnl = realized_pnl
-                existing.fee_total = fee_total
-                existing.tax_total = tax_total
-                existing.fx_stale = fx_stale
-                existing.payload = payload
-                existing.updated_at = datetime.now()
-
+            self._write_daily_snapshot(
+                session, account_id=account_id, snapshot_date=snapshot_date, cost_method=cost_method,
+                base_currency=base_currency, total_cash=total_cash, total_market_value=total_market_value,
+                total_equity=total_equity, unrealized_pnl=unrealized_pnl, realized_pnl=realized_pnl,
+                fee_total=fee_total, tax_total=tax_total, fx_stale=fx_stale, payload=payload,
+            )
+            self._verify_snapshot_quotes(session, fx_quotes)
             session.commit()

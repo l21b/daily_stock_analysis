@@ -175,6 +175,7 @@ _DARK_MODE_RULES = {
     "body,.wrap": "background:#0f172a;color:#f1f5f9",
     ".card": "background:#1e293b;color:#f1f5f9",
     ".kpi,.box,.soft,.tag,.tint": "background:#334155",
+    ".kpi,.kpi td,.sec": "border-color:#475569",
     ".muted,.kl,.sec": "color:#cbd5e1",
     ".red": "color:#fecaca",
     ".green": "color:#a7f3d0",
@@ -251,9 +252,14 @@ def _prepare_market_review(mv: Any) -> Dict[str, Any]:
 
 def _prepare_stock(s: Any) -> Dict[str, Any]:
     sniper_levels = list(getattr(s, "sniper_levels", ()) or ())
+    # Stack verbose levels at render time even when the mail client drops media queries.
+    stack_levels = any(len(lv.price) > 16 or len(lv.note) > 24 for lv in sniper_levels)
     snapshot_items = list(getattr(s, "snapshot_items", ()) or ())
     technicals = list(getattr(s, "technicals", ()) or ())
-    kpi_short, kpi_full = _split_short_and_long_metrics(snapshot_items + technicals)
+    patterns = next((m for m in technicals if getattr(m, "pattern_rows", ())), None)
+    kpi_short, kpi_full = _split_short_and_long_metrics(
+        snapshot_items + [m for m in technicals if m is not patterns]
+    )
     financials = list(getattr(s, "financials", ()) or ()) + list(getattr(s, "dividend", ()) or ())
     fin_short, fin_full = _split_short_and_long_metrics(financials)
     return {
@@ -273,12 +279,13 @@ def _prepare_stock(s: Any) -> Dict[str, Any]:
         "has_urgent_risk": bool(getattr(s, "has_urgent_risk", False)),
         "position_no": getattr(s, "position_no", ""),
         "position_has": getattr(s, "position_has", ""),
-        "sniper_pairs": _pair_items(sniper_levels),
+        "sniper_rows": [(lv,) for lv in sniper_levels] if stack_levels else _pair_items(sniper_levels),
         "position_size": getattr(s, "position_size", ""),
         "entry_plan": getattr(s, "entry_plan", ""),
         "risk_control": getattr(s, "risk_control", ""),
         "checklist": getattr(s, "checklist", None),
         "attribution": getattr(s, "attribution", None),
+        "patterns": patterns,
         "kpi_pairs": _pair_items(kpi_short),
         "kpi_full_rows": kpi_full,
         "news_items": list(getattr(s, "news_items", ()) or ()),

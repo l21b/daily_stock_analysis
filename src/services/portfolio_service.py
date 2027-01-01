@@ -8,19 +8,26 @@ import logging
 import math
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
-from datetime import date, timedelta
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
+from fractions import Fraction
+from functools import lru_cache
+from numbers import Real
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
+import pandas as pd
 from sqlalchemy.exc import IntegrityError
 
 from data_provider.base import canonical_stock_code, normalize_stock_code
 from src.config import get_config
+from src.core.trading_calendar import get_completed_trading_date
 from src.repositories.portfolio_repo import (
     DuplicateTradeDedupHashError,
     DuplicateTradeUidError,
+    FxQuoteChanged,
     PortfolioBusyError as RepoPortfolioBusyError,
     PortfolioRepository,
+    SnapshotBasis,
 )
 
 logger = logging.getLogger(__name__)
@@ -33,6 +40,8 @@ except Exception:  # pragma: no cover - optional dependency path
     yf = None
 
 EPS = 1e-8
+SHORTFALL_REL_TOL = 1e-12
+_QUANTITY_EPS = Fraction(str(EPS))
 VALID_MARKETS = {"cn", "hk", "us", "jp", "kr", "tw", "au"}
 PARTIAL_VALUATION_MARKETS = {"jp", "kr", "tw", "au"}
 VALID_COST_METHODS = {"fifo", "avg"}
@@ -55,6 +64,17 @@ def _portfolio_limitations_for_market(market: str) -> List[str]:
         "fx_and_cost_basis_partial",
         "sector_and_risk_metrics_limited",
     ]
+
+
+def _shortfall_not_expanded(
+    current: float,
+    baseline_oversold: bool,
+    baseline: float,
+) -> bool:
+    """Allow an oversell only when the same sell was already oversold and did not expand."""
+    if not baseline_oversold:
+        return False
+    return current <= baseline * (1.0 + SHORTFALL_REL_TOL)
 
 
 def _merge_portfolio_limitations(*groups: Iterable[str]) -> List[str]:
@@ -96,9 +116,40 @@ class PortfolioOversellError(ValueError):
 
 
 @dataclass
+class FxQuality:
+    """Track unreliable conversions separately from normal quote carry-forward."""
+
+    used_fallback: bool = False
+    quotes: Dict[Tuple[str, str, date], Optional[Tuple[float, bool, str, date]]] = field(default_factory=dict)
+
+    def inputs(self) -> list:
+        return [
+            [base, target, day.isoformat(), self.signature(quote)]
+            for (base, target, day), quote in self.quotes.items()
+        ]
+
+    @staticmethod
+    def signature(quote: Optional[Tuple[float, bool, str, date]]) -> Optional[list]:
+        if quote is None:
+            return None
+        rate, stale, method, day = quote
+        return [rate, stale, method, day.isoformat()]
+
+
+@dataclass
 class _AvgState:
-    quantity: float = 0.0
-    total_cost: float = 0.0
+    quantity: Fraction = Fraction(0)
+    total_cost: Fraction = Fraction(0)
+    legacy_quantity: float = 0.0
+
+    def buy(self, quantity: float, cost: Fraction = Fraction(0)) -> None:
+        self.quantity += Fraction(str(quantity))
+        self.legacy_quantity += quantity
+        self.total_cost += cost
+
+    def split(self, ratio: float) -> None:
+        self.quantity *= Fraction(str(ratio))
+        self.legacy_quantity *= ratio
 
 
 @dataclass(frozen=True)
@@ -111,11 +162,99 @@ class _ResolvedPositionPrice:
     provider: Optional[str] = None
 
 
+_CloseLookup = Callable[[str, str], _ResolvedPositionPrice]
+
+
+def make_close_lookup(
+    repo: PortfolioRepository, as_of: date, *, current_time: datetime, server_day: Optional[date] = None,
+) -> _CloseLookup:
+    """Use one market clock for price selection and freshness across all quote keys."""
+
+    @lru_cache(maxsize=None)
+    def completed_session(market: str) -> Optional[date]:
+        # A batch can target a session already completed ahead of its reference
+        # timezone. Only explicit historical valuations cap the exchange clock.
+        if server_day is not None and as_of > server_day:
+            return None
+        cutoff = as_of if server_day is not None and as_of < server_day else None
+        return get_completed_trading_date(market, current_time=current_time, as_of=cutoff)
+
+    def lookup_close(market: str, symbol: str) -> _ResolvedPositionPrice:
+        completed = completed_session(market)
+        # Only a verified close may extend the current price lookup past the
+        # server day. Ledger events and FX remain bounded by the snapshot date.
+        through = max(as_of, completed) if completed is not None else as_of
+        close = repo.get_latest_close_with_date(
+            symbol=symbol, as_of=through, market=market, completed=completed,
+        )
+        if close is not None:
+            close_price, close_date = close
+            if close_price > 0:
+                return _ResolvedPositionPrice(
+                    price=float(close_price),
+                    source="history_close",
+                    price_date=close_date,
+                    # The server may be a day ahead while the exchange is still trading.
+                    is_stale=close_date < (completed or as_of),
+                    is_available=True,
+                )
+
+        return _ResolvedPositionPrice(
+            price=0.0,
+            source="missing",
+            price_date=None,
+            is_stale=True,
+            is_available=False,
+        )
+
+    return lookup_close
+
+
 class PortfolioService:
     """Business logic for account CRUD, event writes, and snapshot replay."""
 
     def __init__(self, repo: Optional[PortfolioRepository] = None):
         self.repo = repo or PortfolioRepository()
+
+    def _get_ledger_scope_info(self) -> Tuple[Optional[str], List[str]]:
+        info_getter = getattr(self.repo, "get_ledger_scope_info", None)
+        if callable(info_getter):
+            raw = info_getter()
+            if isinstance(raw, tuple) and len(raw) == 2:
+                scope, ancestors = raw
+                clean_scope = scope.strip() if isinstance(scope, str) and scope.strip() else None
+                clean_ancestors = (
+                    [item.strip() for item in ancestors if isinstance(item, str) and item.strip()]
+                    if isinstance(ancestors, list)
+                    else []
+                )
+                return clean_scope, clean_ancestors
+        getter = getattr(self.repo, "get_ledger_scope", None)
+        if callable(getter):
+            value = getter()
+            if isinstance(value, str) and value.strip():
+                return value.strip(), []
+        return None, []
+
+    def _scope_info_after_commit(self) -> Tuple[Optional[str], List[str]]:
+        """Only enrich an already committed response. Never use this for identity checks."""
+        try:
+            return self._get_ledger_scope_info()
+        except Exception as exc:
+            # The write is durable. Reporting failure could prompt a duplicate trade.
+            logger.warning("Optional ledger scope unavailable for portfolio response (%s)", type(exc).__name__)
+            return None, []
+
+    def get_ledger_scope(self) -> Optional[str]:
+        """Return optional scope metadata for a completed write, delete or import."""
+        scope, _ = self._scope_info_after_commit()
+        return scope
+
+    def _with_committed_scope(self, result: Dict[str, Any]) -> Dict[str, Any]:
+        scope = self.get_ledger_scope()
+        if scope:
+            result["ledger_scope"] = scope
+        return result
 
     # ------------------------------------------------------------------
     # Account CRUD
@@ -141,11 +280,24 @@ class PortfolioService:
             base_currency=base_currency_norm,
             owner_id=(owner_id or "").strip() or None,
         )
-        return self._account_to_dict(row)
+        ledger_scope, previous_scopes = self._scope_info_after_commit()
+        return self._account_to_dict(
+            row,
+            ledger_scope=ledger_scope,
+            previous_ledger_scopes=previous_scopes,
+        )
 
     def list_accounts(self, include_inactive: bool = False) -> List[Dict[str, Any]]:
         rows = self.repo.list_accounts(include_inactive=include_inactive)
-        return [self._account_to_dict(r) for r in rows]
+        ledger_scope, previous_scopes = self._get_ledger_scope_info()
+        return [
+            self._account_to_dict(
+                r,
+                ledger_scope=ledger_scope,
+                previous_ledger_scopes=previous_scopes,
+            )
+            for r in rows
+        ]
 
     def update_account(
         self,
@@ -180,7 +332,12 @@ class PortfolioService:
         row = self.repo.update_account(account_id, fields)
         if row is None:
             return None
-        return self._account_to_dict(row)
+        ledger_scope, previous_scopes = self._scope_info_after_commit()
+        return self._account_to_dict(
+            row,
+            ledger_scope=ledger_scope,
+            previous_ledger_scopes=previous_scopes,
+        )
 
     def deactivate_account(self, account_id: int) -> bool:
         return self.repo.deactivate_account(account_id)
@@ -213,9 +370,10 @@ class PortfolioService:
         trade_uid: Optional[str] = None,
         dedup_hash: Optional[str] = None,
         note: Optional[str] = None,
+        include_ledger_scope: bool = True,
     ) -> Dict[str, Any]:
         with self.repo.portfolio_write_session() as session:
-            return self._record_trade_in_session(
+            result = self._record_trade_in_session(
                 session=session,
                 account_id=account_id,
                 symbol=symbol,
@@ -231,6 +389,7 @@ class PortfolioService:
                 dedup_hash=dedup_hash,
                 note=note,
             )
+        return self._with_committed_scope(result) if include_ledger_scope else result
 
     def record_trade_in_session(
         self,
@@ -341,6 +500,17 @@ class PortfolioService:
                     quantity=float(quantity),
                     session=session,
                 )
+            baseline_shortfalls = (
+                self._collect_position_oversell_shortfalls(
+                    session=session,
+                    account_id=account_id,
+                    symbol=symbol_norm,
+                    market=market_norm,
+                    currency=currency_norm,
+                )
+                if (side_norm == "sell" and not defer_future_validation)
+                else None
+            )
             row = self.repo.add_trade_in_session(
                 session=session,
                 account_id=account_id,
@@ -361,6 +531,7 @@ class PortfolioService:
                 self.validate_position_timeline_in_session(
                     session=session, account_id=account_id, symbol=symbol_norm,
                     market=market_norm, currency=currency_norm,
+                    baseline_shortfalls=baseline_shortfalls,
                 )
             return {"id": int(row.id)}
         except (DuplicateTradeUidError, DuplicateTradeDedupHashError) as exc:
@@ -405,7 +576,7 @@ class PortfolioService:
                     note=(note or "").strip() or None,
                     source_uid=source_uid_norm,
                 )
-                return {"id": int(row.id)}
+                created_id = int(row.id)
         except IntegrityError as exc:
             # The partial UNIQUE index on (account_id, source_uid) is the
             # authoritative guard: a concurrent sync can pass the pre-insert
@@ -420,6 +591,7 @@ class PortfolioService:
                     f"Duplicate cash source_uid for account_id={account_id}: {source_uid_norm}"
                 ) from exc
             raise
+        return self._with_committed_scope({"id": created_id})
 
     def record_corporate_action(
         self,
@@ -463,6 +635,24 @@ class PortfolioService:
                 event_date=effective_date,
                 event_kind="corporate_action",
             )
+            should_validate_split = (
+                action_type_norm == "split_adjustment"
+                and split_ratio is not None
+                and self._is_effective_split_ratio(float(split_ratio))
+                and float(split_ratio) < 1.0
+            )
+            baseline_shortfalls = (
+                self._collect_position_oversell_shortfalls(
+                    session=session,
+                    account_id=account_id,
+                    symbol=symbol_norm,
+                    market=market_norm,
+                    currency=currency_norm,
+                    strict=False,
+                )
+                if should_validate_split
+                else None
+            )
             row = self.repo.add_corporate_action_in_session(
                 session=session,
                 account_id=account_id,
@@ -475,11 +665,56 @@ class PortfolioService:
                 split_ratio=split_ratio,
                 note=(note or "").strip() or None,
             )
-            return {"id": int(row.id)}
+            if should_validate_split:
+                self.validate_position_timeline_in_session(
+                    session=session,
+                    account_id=account_id,
+                    symbol=symbol_norm,
+                    market=market_norm,
+                    currency=currency_norm,
+                    strict=False,
+                    validate_from_key=(effective_date, 1, int(row.id)),
+                    baseline_shortfalls=baseline_shortfalls,
+                )
+            created_id = int(row.id)
+        return self._with_committed_scope({"id": created_id})
 
     def delete_trade_event(self, trade_id: int) -> bool:
         with self.repo.portfolio_write_session() as session:
-            return self.repo.delete_trade_in_session(session=session, trade_id=trade_id)
+            row = self.repo.get_trade_in_session(session=session, trade_id=trade_id)
+            if row is None:
+                return False
+            account_id = int(row.account_id)
+            symbol = row.symbol
+            market = row.market
+            currency = row.currency
+            trade_date = row.trade_date
+            side = (row.side or "").strip().lower()
+            baseline_shortfalls = (
+                self._collect_position_oversell_shortfalls(
+                    session=session,
+                    account_id=account_id,
+                    symbol=symbol,
+                    market=market,
+                    currency=currency,
+                    strict=False,
+                )
+                if side == "buy"
+                else None
+            )
+            deleted = self.repo.delete_trade_in_session(session=session, trade_id=trade_id)
+            if deleted and side == "buy":
+                self.validate_position_timeline_in_session(
+                    session=session,
+                    account_id=account_id,
+                    symbol=symbol,
+                    market=market,
+                    currency=currency,
+                    strict=False,
+                    validate_from_key=(trade_date, 2, int(trade_id)),
+                    baseline_shortfalls=baseline_shortfalls,
+                )
+            return deleted
 
     def delete_cash_ledger_event(self, entry_id: int) -> bool:
         with self.repo.portfolio_write_session() as session:
@@ -487,7 +722,46 @@ class PortfolioService:
 
     def delete_corporate_action_event(self, action_id: int) -> bool:
         with self.repo.portfolio_write_session() as session:
-            return self.repo.delete_corporate_action_in_session(session=session, action_id=action_id)
+            row = self.repo.get_corporate_action_in_session(session=session, action_id=action_id)
+            if row is None:
+                return False
+            account_id = int(row.account_id)
+            symbol = row.symbol
+            market = row.market
+            currency = row.currency
+            effective_date = row.effective_date
+            action_type = (row.action_type or "").strip().lower()
+            split_ratio = float(row.split_ratio or 0.0)
+            should_validate_split = (
+                action_type == "split_adjustment"
+                and self._is_effective_split_ratio(split_ratio)
+                and split_ratio > 1.0
+            )
+            baseline_shortfalls = (
+                self._collect_position_oversell_shortfalls(
+                    session=session,
+                    account_id=account_id,
+                    symbol=symbol,
+                    market=market,
+                    currency=currency,
+                    strict=False,
+                )
+                if should_validate_split
+                else None
+            )
+            deleted = self.repo.delete_corporate_action_in_session(session=session, action_id=action_id)
+            if deleted and should_validate_split:
+                self.validate_position_timeline_in_session(
+                    session=session,
+                    account_id=account_id,
+                    symbol=symbol,
+                    market=market,
+                    currency=currency,
+                    strict=False,
+                    validate_from_key=(effective_date, 1, int(action_id)),
+                    baseline_shortfalls=baseline_shortfalls,
+                )
+            return deleted
 
     def list_trade_events(
         self,
@@ -627,9 +901,19 @@ class PortfolioService:
         cost_method: str = "fifo",
         include_realtime: bool = True,
         read_only: bool = False,
+        snapshot_only: bool = False,
+        expected_snapshot: Optional[SnapshotBasis] = None,
+        saved_prices: Optional[dict] = None,
+        lookup_close: Optional[_CloseLookup] = None,
+        unrounded_prices: bool = False,
     ) -> Dict[str, Any]:
         """Replay holdings; read-only callers skip live quotes and snapshot writes."""
-        as_of_date = as_of or date.today()
+        today = date.today()
+        as_of_date = as_of or today
+        if lookup_close is None:
+            lookup_close = make_close_lookup(
+                self.repo, as_of_date, current_time=datetime.now(timezone.utc), server_day=today,
+            )
         method = self._normalize_cost_method(cost_method)
 
         if account_id is not None:
@@ -653,34 +937,51 @@ class PortfolioService:
         }
 
         for account in account_rows:
-            account_snapshot = self._replay_account(
-                account=account,
-                as_of_date=as_of_date,
-                cost_method=method,
-                include_realtime=include_realtime and not read_only,
-            )
-
-            if not read_only:
-                self.repo.replace_positions_lots_and_snapshot(
-                    account_id=account.id,
-                    snapshot_date=as_of_date,
+            replay_prices = saved_prices
+            for attempt in range(2):
+                account_snapshot = self._replay_account(
+                    account=account,
+                    as_of_date=as_of_date,
                     cost_method=method,
-                    base_currency=account.base_currency,
-                    total_cash=account_snapshot["total_cash"],
-                    total_market_value=account_snapshot["total_market_value"],
-                    total_equity=account_snapshot["total_equity"],
-                    unrealized_pnl=account_snapshot["unrealized_pnl"],
-                    realized_pnl=account_snapshot["realized_pnl"],
-                    fee_total=account_snapshot["fee_total"],
-                    tax_total=account_snapshot["tax_total"],
-                    fx_stale=account_snapshot["fx_stale"],
-                    payload=json.dumps(account_snapshot["payload"], ensure_ascii=False),
-                    positions=account_snapshot["positions_cache"],
-                    lots=account_snapshot["lots_cache"],
-                    valuation_currency=account.base_currency,
+                    include_realtime=include_realtime and not read_only,
+                    saved_prices=replay_prices,
+                    lookup_close=lookup_close,
                 )
 
-            accounts_payload.append(account_snapshot["public"])
+                if read_only:
+                    break
+                try:
+                    daily_snapshot = dict(
+                        account_id=account.id,
+                        snapshot_date=as_of_date,
+                        cost_method=method,
+                        base_currency=account.base_currency,
+                        total_cash=account_snapshot["total_cash"],
+                        total_market_value=account_snapshot["total_market_value"],
+                        total_equity=account_snapshot["total_equity"],
+                        unrealized_pnl=account_snapshot["unrealized_pnl"],
+                        realized_pnl=account_snapshot["realized_pnl"],
+                        fee_total=account_snapshot["fee_total"],
+                        tax_total=account_snapshot["tax_total"],
+                        fx_stale=account_snapshot["fx_stale"],
+                        fx_quotes=account_snapshot["fx_quotes"],
+                        payload=json.dumps(account_snapshot["payload"], ensure_ascii=False),
+                    )
+                    if snapshot_only:
+                        self.repo.upsert_daily_snapshot(**daily_snapshot, expected_snapshot=expected_snapshot)
+                    else:
+                        self.repo.replace_positions_lots_and_snapshot(
+                            **daily_snapshot,
+                            positions=account_snapshot["positions_cache"],
+                            lots=account_snapshot["lots_cache"],
+                            valuation_currency=account.base_currency,
+                        )
+                    break
+                except FxQuoteChanged:
+                    if attempt:
+                        raise
+                    # Retry once with fresh rates and the same observed stock prices.
+                    replay_prices = self.snapshot_prices({"positions": account_snapshot["raw_positions"]})
             aggregate["limitations"] = _merge_portfolio_limitations(
                 aggregate["limitations"],
                 account_snapshot["public"].get("limitations", []),
@@ -699,6 +1000,11 @@ class PortfolioService:
                 as_of_date=as_of_date,
             )
             account_snapshot["public"]["total_market_value_aggregate"] = round(mv_cny, 6)
+            # Only risk calculations need prices before public snapshot and cache rounding.
+            payload = account_snapshot["public"]
+            if unrounded_prices:
+                payload = {**payload, "positions": account_snapshot["raw_positions"]}
+            accounts_payload.append(payload)
             eq_cny, stale_eq, _ = self._convert_amount(
                 amount=account_snapshot["total_equity"],
                 from_currency=account.base_currency,
@@ -739,6 +1045,7 @@ class PortfolioService:
             aggregate["tax_total"] += tax_cny
             aggregate["fx_stale"] = aggregate["fx_stale"] or any(
                 [
+                    account_snapshot["fx_stale"],
                     stale_cash,
                     stale_mv,
                     stale_eq,
@@ -832,7 +1139,7 @@ class PortfolioService:
         currency: str,
         as_of_date: date,
         strict_symbol: bool = False,
-    ) -> float:
+    ) -> Fraction:
         key = self._position_key(symbol, market, currency, strict=strict_symbol)
         _, avg_state = self._replay_position_quantities(
             account_id=account_id,
@@ -840,7 +1147,7 @@ class PortfolioService:
             as_of_date=as_of_date,
             session=session,
         )
-        return float(avg_state.quantity)
+        return avg_state.quantity
 
     def _resolve_event_currency_in_session(
         self,
@@ -877,6 +1184,7 @@ class PortfolioService:
             return default_currency
 
         strict_symbol = event_kind == "sell"
+        required = Fraction(str(required_quantity))
         default_qty = self._held_quantity_in_session(
             session=session,
             account_id=account_id,
@@ -887,9 +1195,9 @@ class PortfolioService:
             strict_symbol=strict_symbol,
         )
         if event_kind == "sell":
-            if default_qty + EPS >= required_quantity:
+            if default_qty > 0 and default_qty + _QUANTITY_EPS >= required:
                 return default_currency
-        elif default_qty > EPS:
+        elif default_qty > 0:
             return default_currency
 
         legacy_qty = self._held_quantity_in_session(
@@ -902,9 +1210,9 @@ class PortfolioService:
             strict_symbol=strict_symbol,
         )
         if event_kind == "sell":
-            if legacy_qty > EPS and (default_qty <= EPS or legacy_qty + EPS >= required_quantity):
+            if legacy_qty > 0 and (default_qty <= 0 or legacy_qty + _QUANTITY_EPS >= required):
                 return AGGREGATE_CURRENCY
-        elif legacy_qty > EPS:
+        elif legacy_qty > 0:
             return AGGREGATE_CURRENCY
 
         return default_currency
@@ -930,15 +1238,44 @@ class PortfolioService:
         self._consume_fifo_lots(fifo_lots, quantity, key[0], trade_date)
         self._consume_avg_position(avg_state, quantity, key[0], trade_date)
 
+    @staticmethod
+    def _is_effective_split_ratio(split_ratio: float) -> bool:
+        return abs(split_ratio - 1.0) > EPS
+
+    def _collect_position_oversell_shortfalls(
+        self,
+        *,
+        session: Any,
+        account_id: int,
+        symbol: str,
+        market: str,
+        currency: str,
+        strict: bool = True,
+    ) -> Dict[int, Tuple[bool, float, bool, float]]:
+        shortfalls: Dict[int, Tuple[bool, float, bool, float]] = {}
+        self._replay_position_quantities(
+            account_id=account_id,
+            key=self._position_key(symbol, market, currency, strict=strict),
+            as_of_date=date.max,
+            session=session,
+            shortfalls_out=shortfalls,
+        )
+        return shortfalls
+
     def validate_position_timeline_in_session(
         self, *, session: Any, account_id: int, symbol: str, market: str, currency: str,
+        strict: bool = True,
+        validate_from_key: Optional[Tuple[date, int, int]] = None,
+        baseline_shortfalls: Optional[Dict[int, Tuple[bool, float, bool, float]]] = None,
     ) -> None:
         """Check the staged position and all later sales under both FIFO and avg replay."""
         self._replay_position_quantities(
             account_id=account_id,
-            key=self._position_key(symbol, market, currency, strict=True),
+            key=self._position_key(symbol, market, currency, strict=strict),
             as_of_date=date.max,
             session=session,
+            validate_from_key=validate_from_key,
+            baseline_shortfalls=baseline_shortfalls,
         )
 
     @classmethod
@@ -963,6 +1300,9 @@ class PortfolioService:
         key: Tuple[str, str, str],
         as_of_date: date,
         session: Optional[Any] = None,
+        validate_from_key: Optional[Tuple[date, int, int]] = None,
+        baseline_shortfalls: Optional[Dict[int, Tuple[bool, float, bool, float]]] = None,
+        shortfalls_out: Optional[Dict[int, Tuple[bool, float, bool, float]]] = None,
     ) -> Tuple[List[Dict[str, Any]], _AvgState]:
         if session is None:
             trades = self.repo.list_trades(account_id, as_of=as_of_date)
@@ -1000,7 +1340,8 @@ class PortfolioService:
 
         fifo_lots: List[Dict[str, Any]] = []
         avg_state = _AvgState()
-        for event_type, event_date, _, event in events:
+        for event_type, event_date, event_id, event in events:
+            event_key = (event_date, event_priority[event_type], int(event_id or 0))
             if event_type == "corp":
                 action_type = (event.action_type or "").strip().lower()
                 if action_type != "split_adjustment":
@@ -1008,11 +1349,10 @@ class PortfolioService:
                 split_ratio = float(event.split_ratio or 0.0)
                 if split_ratio <= 0:
                     raise ValueError(f"Invalid split_ratio for {key[0]}")
-                if abs(split_ratio - 1.0) <= EPS:
+                if not self._is_effective_split_ratio(split_ratio):
                     continue
-                for lot in fifo_lots:
-                    lot["remaining_quantity"] *= split_ratio
-                avg_state.quantity *= split_ratio
+                self._split_fifo_lots(fifo_lots, split_ratio)
+                avg_state.split(split_ratio)
                 continue
 
             qty = float(event.quantity or 0.0)
@@ -1020,24 +1360,104 @@ class PortfolioService:
                 raise ValueError(f"Invalid trade quantity for {key[0]}")
             side = (event.side or "").strip().lower()
             if side == "buy":
-                fifo_lots.append({"remaining_quantity": qty, "unit_cost": 0.0})
-                avg_state.quantity += qty
+                fifo_lots.append({
+                    "remaining_quantity": Fraction(str(qty)), "legacy_quantity": qty, "unit_cost": Fraction(0),
+                })
+                avg_state.buy(qty)
                 continue
             if side != "sell":
                 raise ValueError(f"Unsupported trade side: {event.side}")
 
-            self._consume_fifo_lots(fifo_lots, qty, key[0], event_date)
-            self._consume_avg_position(avg_state, qty, key[0], event_date)
+            fifo_copy = [dict(lot) for lot in fifo_lots]
+            fifo_exc: Optional[PortfolioOversellError] = None
+            try:
+                self._consume_fifo_lots(fifo_copy, qty, key[0], event_date)
+                fifo_oversold = False
+                fifo_shortfall = 0.0
+                next_fifo = fifo_copy
+            except PortfolioOversellError as exc:
+                fifo_oversold = True
+                fifo_shortfall = max(0.0, float(exc.requested_quantity) - float(exc.available_quantity))
+                fifo_exc = exc
+                next_fifo = []
+
+            avg_copy = _AvgState(
+                quantity=avg_state.quantity,
+                total_cost=avg_state.total_cost,
+                legacy_quantity=avg_state.legacy_quantity,
+            )
+            avg_exc: Optional[PortfolioOversellError] = None
+            try:
+                self._consume_avg_position(avg_copy, qty, key[0], event_date)
+                avg_oversold = False
+                avg_shortfall = 0.0
+                next_avg = avg_copy
+            except PortfolioOversellError as exc:
+                avg_oversold = True
+                avg_shortfall = max(0.0, float(exc.requested_quantity) - float(exc.available_quantity))
+                avg_exc = exc
+                next_avg = _AvgState()
+
+            sell_key = int(event_id or 0)
+            if shortfalls_out is not None:
+                if sell_key > 0:
+                    shortfalls_out[sell_key] = (
+                        fifo_oversold,
+                        fifo_shortfall,
+                        avg_oversold,
+                        avg_shortfall,
+                    )
+                fifo_lots = next_fifo
+                avg_state = next_avg
+            elif not fifo_oversold and not avg_oversold:
+                fifo_lots = next_fifo
+                avg_state = next_avg
+            elif baseline_shortfalls is not None:
+                base_fifo_oversold, base_fifo_shortfall, base_avg_oversold, base_avg_shortfall = (
+                    baseline_shortfalls.get(sell_key, (False, 0.0, False, 0.0))
+                )
+                fifo_ok = (not fifo_oversold) or _shortfall_not_expanded(
+                    fifo_shortfall, base_fifo_oversold, base_fifo_shortfall
+                )
+                avg_ok = (not avg_oversold) or _shortfall_not_expanded(
+                    avg_shortfall, base_avg_oversold, base_avg_shortfall
+                )
+                if fifo_ok and avg_ok:
+                    fifo_lots = next_fifo
+                    avg_state = next_avg
+                else:
+                    raise fifo_exc if not fifo_ok else avg_exc
+            elif validate_from_key is not None and event_key < validate_from_key:
+                fifo_lots = next_fifo
+                avg_state = next_avg
+            else:
+                raise fifo_exc or avg_exc
 
         return fifo_lots, avg_state
+
+    @staticmethod
+    def snapshot_prices(payload: dict) -> dict:
+        """Retain observed stock prices when only the FX inputs have changed."""
+        return {
+            (pos["symbol"], pos["market"], pos["currency"]): _ResolvedPositionPrice(
+                price=pos["last_price"], source=pos["price_source"],
+                price_date=date.fromisoformat(pos["price_date"]), is_stale=pos["price_stale"],
+                is_available=True, provider=pos.get("price_provider"),
+            )
+            for pos in payload.get("positions", [])
+            if pos.get("price_source") in ("realtime_quote", "history_close")
+            and pos.get("price_available") and pos.get("price_date")
+        }
 
     def _replay_account(
         self,
         *,
         account: Any,
+        lookup_close: _CloseLookup,
         as_of_date: date,
         cost_method: str,
         include_realtime: bool,
+        saved_prices: Optional[dict] = None,
     ) -> Dict[str, Any]:
         trades = self.repo.list_trades(account.id, as_of=as_of_date)
         cash_ledger = self.repo.list_cash_ledger(account.id, as_of=as_of_date)
@@ -1060,6 +1480,7 @@ class PortfolioService:
         taxes_total_base = 0.0
         realized_pnl_base = 0.0
         fx_stale = False
+        fx_quality = FxQuality()
 
         fifo_lots: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = defaultdict(list)
         avg_state: Dict[Tuple[str, str, str], _AvgState] = defaultdict(_AvgState)
@@ -1093,23 +1514,26 @@ class PortfolioService:
                 side = (event.side or "").lower().strip()
                 if side == "buy":
                     cash_balances[key[2]] -= (gross + fee + tax)
+                    # Keep ratios exact through partial sales and splits, including
+                    # recurring unit costs such as 8/3. Convert only for display/storage.
+                    bought = Fraction(str(qty))
+                    purchase_cost = bought * Fraction(str(price)) + Fraction(str(fee)) + Fraction(str(tax))
                     if cost_method == "fifo":
-                        unit_cost = (gross + fee + tax) / qty
+                        unit_cost = purchase_cost / bought
                         fifo_lots[key].append(
                             {
                                 "symbol": key[0],
                                 "market": key[1],
                                 "currency": key[2],
                                 "open_date": event_date,
-                                "remaining_quantity": qty,
+                                "remaining_quantity": bought,
+                                "legacy_quantity": qty,
                                 "unit_cost": unit_cost,
                                 "source_trade_id": event.id,
                             }
                         )
                     else:
-                        state = avg_state[key]
-                        state.quantity += qty
-                        state.total_cost += (gross + fee + tax)
+                        avg_state[key].buy(qty, purchase_cost)
                 elif side == "sell":
                     cash_balances[key[2]] += (gross - fee - tax)
                     proceeds_net = gross - fee - tax
@@ -1133,6 +1557,8 @@ class PortfolioService:
                         from_currency=key[2],
                         to_currency=account.base_currency,
                         as_of_date=event_date,
+                        historical=event_date < as_of_date,
+                        quality=fx_quality,
                     )
                     realized_pnl_base += realized_base
                     fx_stale = fx_stale or stale_realized
@@ -1144,12 +1570,16 @@ class PortfolioService:
                     from_currency=key[2],
                     to_currency=account.base_currency,
                     as_of_date=event_date,
+                    historical=event_date < as_of_date,
+                    quality=fx_quality,
                 )
                 tax_base, stale_tax, _ = self._convert_amount(
                     amount=tax,
                     from_currency=key[2],
                     to_currency=account.base_currency,
                     as_of_date=event_date,
+                    historical=event_date < as_of_date,
+                    quality=fx_quality,
                 )
                 fees_total_base += fee_base
                 taxes_total_base += tax_base
@@ -1173,32 +1603,45 @@ class PortfolioService:
                         fifo_lots=fifo_lots,
                         avg_state=avg_state,
                     )
-                    if qty_held > EPS:
+                    if qty_held > 0:
                         cash_balances[key[2]] += qty_held * per_share
                 elif action_type == "split_adjustment":
                     split_ratio = float(event.split_ratio or 0.0)
                     if split_ratio <= 0:
                         raise ValueError(f"Invalid split_ratio for {event.symbol}")
-                    if abs(split_ratio - 1.0) <= EPS:
+                    if not self._is_effective_split_ratio(split_ratio):
                         continue
                     if cost_method == "fifo":
-                        for lot in fifo_lots[key]:
-                            lot["remaining_quantity"] *= split_ratio
-                            lot["unit_cost"] /= split_ratio
+                        self._split_fifo_lots(fifo_lots[key], split_ratio)
                     else:
-                        state = avg_state[key]
-                        state.quantity *= split_ratio
+                        avg_state[key].split(split_ratio)
                 else:
                     raise ValueError(f"Unsupported corporate action type: {event.action_type}")
 
-        position_rows, lot_rows, market_value_base, total_cost_base, stale_pos = self._build_positions(
+        raw_positions, lot_rows, market_value_base, total_cost_base, stale_pos = self._build_positions(
             account=account,
+            lookup_close=lookup_close,
             as_of_date=as_of_date,
             cost_method=cost_method,
             fifo_lots=fifo_lots,
             avg_state=avg_state,
+            fx_quality=fx_quality,
+            saved_prices=saved_prices,
             include_realtime=include_realtime,
         )
+        position_rows = []
+        for pos in raw_positions:
+            avg_val = float(pos["avg_cost"])
+            price_val = float(pos["last_price"])
+            rounded_avg = round(avg_val, 8)
+            rounded_price = round(price_val, 8)
+            position_rows.append(
+                {
+                    **pos,
+                    "avg_cost": rounded_avg if (avg_val <= 0 or rounded_avg > 0) else avg_val,
+                    "last_price": rounded_price if (price_val <= 0 or rounded_price > 0) else price_val,
+                }
+            )
         fx_stale = fx_stale or stale_pos
 
         total_cash_base = 0.0
@@ -1208,6 +1651,7 @@ class PortfolioService:
                 from_currency=currency,
                 to_currency=account.base_currency,
                 as_of_date=as_of_date,
+                quality=fx_quality,
             )
             total_cash_base += converted
             fx_stale = fx_stale or stale
@@ -1248,7 +1692,9 @@ class PortfolioService:
 
         return {
             "public": account_payload,
-            "payload": account_payload,
+            "fx_quotes": fx_quality.quotes,
+            "payload": {**account_payload, "fx_fallback": fx_quality.used_fallback, "fx_inputs": fx_quality.inputs()},
+            "raw_positions": raw_positions,
             "positions_cache": position_rows,
             "lots_cache": lot_rows,
             "total_cash": float(total_cash_base),
@@ -1265,11 +1711,14 @@ class PortfolioService:
         self,
         *,
         account: Any,
+        lookup_close: _CloseLookup,
         as_of_date: date,
         cost_method: str,
         fifo_lots: Dict[Tuple[str, str, str], List[Dict[str, Any]]],
         avg_state: Dict[Tuple[str, str, str], _AvgState],
         include_realtime: bool = True,
+        fx_quality: Optional[FxQuality] = None,
+        saved_prices: Optional[dict] = None,
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], float, float, bool]:
         position_rows: List[Dict[str, Any]] = []
         lot_rows: List[Dict[str, Any]] = []
@@ -1284,18 +1733,14 @@ class PortfolioService:
             keys = list(avg_state.keys())
 
         active_symbols: List[str] = []
-        if include_realtime and as_of_date == date.today():
+        if saved_prices is None and include_realtime and as_of_date == date.today():
             for key in sorted(keys):
                 symbol, _, _ = key
                 if cost_method == "fifo":
-                    qty = sum(
-                        float(lot["remaining_quantity"])
-                        for lot in fifo_lots[key]
-                        if lot["remaining_quantity"] > EPS
-                    )
+                    active = sum(lot["remaining_quantity"] for lot in fifo_lots[key]) >= _QUANTITY_EPS
                 else:
-                    qty = float(avg_state[key].quantity)
-                if qty > EPS:
+                    active = avg_state[key].quantity >= _QUANTITY_EPS
+                if active:
                     active_symbols.append(symbol)
         realtime_prices = (
             self._prefetch_realtime_position_prices(active_symbols)
@@ -1307,20 +1752,26 @@ class PortfolioService:
             symbol, market, currency = key
 
             if cost_method == "fifo":
-                active_lots = [lot for lot in fifo_lots[key] if lot["remaining_quantity"] > EPS]
-                qty = sum(float(lot["remaining_quantity"]) for lot in active_lots)
-                if qty <= EPS:
+                active_lots = fifo_lots[key]
+                quantity = Fraction(0)
+                cost = Fraction(0)
+                for lot in active_lots:
+                    remaining = lot["remaining_quantity"]
+                    quantity += remaining
+                    cost += remaining * lot["unit_cost"]
+                if quantity < _QUANTITY_EPS:
                     continue
-                total_cost = sum(float(lot["remaining_quantity"]) * float(lot["unit_cost"]) for lot in active_lots)
-                avg_cost = total_cost / qty
-                lot_rows.extend(active_lots)
+                qty = float(quantity)
+                total_cost = float(cost)
+                avg_cost = cost / quantity
+                lot_rows.extend({k: v for k, v in lot.items() if k != "legacy_quantity"} for lot in active_lots)
             else:
                 state = avg_state[key]
                 qty = float(state.quantity)
                 total_cost = float(state.total_cost)
-                if qty <= EPS:
+                if state.quantity < _QUANTITY_EPS:
                     continue
-                avg_cost = total_cost / qty
+                avg_cost = state.total_cost / state.quantity
                 lot_rows.append(
                     {
                         "symbol": symbol,
@@ -1333,11 +1784,13 @@ class PortfolioService:
                     }
                 )
 
-            price_info = self._resolve_position_price(
+            price_info = (saved_prices or {}).get(key) or self._resolve_position_price(
+                market=market,
+                lookup_close=lookup_close,
                 symbol=symbol,
                 as_of_date=as_of_date,
                 realtime_prices=realtime_prices,
-                include_realtime=include_realtime,
+                include_realtime=include_realtime and saved_prices is None,
             )
             last_price = price_info.price
             limitations = _portfolio_limitations_for_market(market)
@@ -1349,12 +1802,14 @@ class PortfolioService:
                     from_currency=currency,
                     to_currency=account.base_currency,
                     as_of_date=as_of_date,
+                    quality=fx_quality,
                 )
                 cost_base, stale_cost, _ = self._convert_amount(
                     amount=total_cost,
                     from_currency=currency,
                     to_currency=account.base_currency,
                     as_of_date=as_of_date,
+                    quality=fx_quality,
                 )
                 unrealized_base = market_base - cost_base
                 fx_stale = fx_stale or stale_market or stale_cost
@@ -1373,9 +1828,9 @@ class PortfolioService:
                     "market": market,
                     "currency": currency,
                     "quantity": round(qty, 8),
-                    "avg_cost": round(avg_cost, 8),
+                    "avg_cost": avg_cost,
                     "total_cost": round(total_cost, 8),
-                    "last_price": round(float(last_price), 8),
+                    "last_price": float(last_price),
                     "market_value_base": round(market_base, 8),
                     "unrealized_pnl_base": round(unrealized_base, 8),
                     "unrealized_pnl_pct": round(unrealized_pct, 8) if unrealized_pct is not None else None,
@@ -1399,6 +1854,8 @@ class PortfolioService:
         self,
         *,
         symbol: str,
+        market: str,
+        lookup_close: _CloseLookup,
         as_of_date: date,
         realtime_prices: Optional[Dict[str, Tuple[Optional[float], Optional[str]]]] = None,
         include_realtime: bool = True,
@@ -1420,25 +1877,7 @@ class PortfolioService:
                     provider=provider,
                 )
 
-        close = self.repo.get_latest_close_with_date(symbol=symbol, as_of=as_of_date)
-        if close is not None:
-            close_price, close_date = close
-            if close_price > 0:
-                return _ResolvedPositionPrice(
-                    price=float(close_price),
-                    source="history_close",
-                    price_date=close_date,
-                    is_stale=close_date < as_of_date,
-                    is_available=True,
-                )
-
-        return _ResolvedPositionPrice(
-            price=0.0,
-            source="missing",
-            price_date=None,
-            is_stale=True,
-            is_available=False,
-        )
+        return lookup_close(market, symbol)
 
     def _prefetch_realtime_position_prices(
         self,
@@ -1630,30 +2069,57 @@ class PortfolioService:
         return values
 
     @staticmethod
+    def _split_fifo_lots(lots: List[Dict[str, Any]], split_ratio: float) -> None:
+        ratio = Fraction(str(split_ratio))
+        for lot in lots:
+            lot["remaining_quantity"] *= ratio
+            lot["legacy_quantity"] *= split_ratio
+            lot["unit_cost"] /= ratio
+
+    @staticmethod
+    def _remaining_after_sale(balance: Fraction, legacy_balance: float) -> Fraction:
+        # Only a tie depends on the old ledger. Reconstructing the float from
+        # the exact balance would lose rounding from earlier buys, splits and sales.
+        if balance == _QUANTITY_EPS:
+            return balance if legacy_balance > EPS else Fraction(0)
+        return balance if balance > _QUANTITY_EPS else Fraction(0)
+
+    @staticmethod
     def _consume_fifo_lots(
         lots: List[Dict[str, Any]],
         quantity: float,
         symbol: str,
         trade_date: Optional[date] = None,
     ) -> float:
-        remaining = quantity
-        cost_basis = 0.0
-        while remaining > EPS:
+        # Keep fractional lot balances exact for subsequent weighted-cost calculations.
+        requested = Fraction(str(quantity))
+        remaining = requested
+        legacy_remaining = quantity
+        cost_basis = Fraction(0)
+        while remaining > 0:
             if not lots:
+                if remaining < requested and remaining <= _QUANTITY_EPS:
+                    break
                 raise PortfolioOversellError(
                     symbol=symbol,
                     trade_date=trade_date,
                     requested_quantity=quantity,
-                    available_quantity=quantity - remaining,
+                    available_quantity=float(requested - remaining),
                 )
             head = lots[0]
-            take = min(remaining, float(head["remaining_quantity"]))
-            cost_basis += take * float(head["unit_cost"])
-            head["remaining_quantity"] = float(head["remaining_quantity"]) - take
+            take = min(remaining, head["remaining_quantity"])
+            cost_basis += take * head["unit_cost"]
+            if legacy_remaining > EPS:
+                legacy_take = min(legacy_remaining, head["legacy_quantity"])
+                head["legacy_quantity"] -= legacy_take
+                legacy_remaining -= legacy_take
+            head["remaining_quantity"] = PortfolioService._remaining_after_sale(
+                head["remaining_quantity"] - take, head["legacy_quantity"],
+            )
             remaining -= take
-            if head["remaining_quantity"] <= EPS:
+            if not head["remaining_quantity"]:
                 lots.pop(0)
-        return cost_basis
+        return float(cost_basis)
 
     @staticmethod
     def _consume_avg_position(
@@ -1662,28 +2128,22 @@ class PortfolioService:
         symbol: str,
         trade_date: Optional[date] = None,
     ) -> float:
-        if state.quantity + EPS < quantity:
+        requested = Fraction(str(quantity))
+        if not state.quantity or requested > state.quantity + _QUANTITY_EPS:
             raise PortfolioOversellError(
                 symbol=symbol,
                 trade_date=trade_date,
                 requested_quantity=quantity,
-                available_quantity=state.quantity,
+                available_quantity=float(state.quantity),
             )
-        if state.quantity <= EPS:
-            raise PortfolioOversellError(
-                symbol=symbol,
-                trade_date=trade_date,
-                requested_quantity=quantity,
-                available_quantity=0.0,
-            )
-        avg_cost = state.total_cost / state.quantity
-        cost_basis = avg_cost * quantity
-        state.quantity -= quantity
-        state.total_cost -= cost_basis
-        if state.quantity <= EPS:
-            state.quantity = 0.0
-            state.total_cost = 0.0
-        return cost_basis
+        sold = min(requested, state.quantity)
+        cost_basis = state.total_cost * sold / state.quantity
+        state.legacy_quantity -= quantity
+        state.quantity = PortfolioService._remaining_after_sale(state.quantity - sold, state.legacy_quantity)
+        if not state.quantity:
+            state.legacy_quantity = 0.0
+        state.total_cost = state.total_cost - cost_basis if state.quantity else Fraction(0)
+        return float(cost_basis)
 
     @staticmethod
     def _held_quantity(
@@ -1694,66 +2154,11 @@ class PortfolioService:
         avg_state: Dict[Tuple[str, str, str], _AvgState],
     ) -> float:
         if cost_method == "fifo":
-            return sum(float(lot["remaining_quantity"]) for lot in fifo_lots.get(key, []))
+            return float(sum(lot["remaining_quantity"] for lot in fifo_lots.get(key, [])))
         return float(avg_state.get(key, _AvgState()).quantity)
 
-    def _select_best_fx_quote(
-        self,
-        *,
-        from_currency: str,
-        to_currency: str,
-        as_of_date: date,
-    ) -> Optional[Tuple[float, bool, str, str]]:
-        """Select the freshest valid cached FX quote across direct and inverse pairs.
-
-        Returns ``(raw_rate, is_stale, method, source)`` where ``method`` is
-        ``"direct_rate"`` (multiply by ``raw_rate``) or ``"inverse_rate"``
-        (divide by ``raw_rate``).
-        """
-        candidates: List[Tuple[Tuple[bool, date, int], float, bool, str, str]] = []
-
-        direct = self.repo.get_latest_fx_rate(
-            from_currency=from_currency,
-            to_currency=to_currency,
-            as_of=as_of_date,
-        )
-        if direct is not None and float(direct.rate or 0.0) > 0:
-            is_stale = bool(direct.is_stale)
-            rate_date = getattr(direct, "rate_date", None) or date.min
-            candidates.append(
-                (
-                    (not is_stale, rate_date, 1),
-                    float(direct.rate),
-                    is_stale,
-                    "direct_rate",
-                    str(getattr(direct, "source", None) or "cache_fallback"),
-                )
-            )
-
-        inverse = self.repo.get_latest_fx_rate(
-            from_currency=to_currency,
-            to_currency=from_currency,
-            as_of=as_of_date,
-        )
-        if inverse is not None and float(inverse.rate or 0.0) > 0:
-            is_stale = bool(inverse.is_stale)
-            rate_date = getattr(inverse, "rate_date", None) or date.min
-            candidates.append(
-                (
-                    (not is_stale, rate_date, 0),
-                    float(inverse.rate),
-                    is_stale,
-                    "inverse_rate",
-                    str(getattr(inverse, "source", None) or "cache_fallback"),
-                )
-            )
-
-        if not candidates:
-            return None
-
-        candidates.sort(key=lambda item: item[0], reverse=True)
-        _, raw_rate, is_stale, method, source = candidates[0]
-        return raw_rate, is_stale, method, source
+    def fx_signature(self, base: str, target: str, day: date, *, session: Any = None) -> Optional[list]:
+        return FxQuality.signature(self.repo.get_best_fx_quote(base, target, day, session=session))
 
     def _convert_amount(
         self,
@@ -1762,6 +2167,9 @@ class PortfolioService:
         from_currency: str,
         to_currency: str,
         as_of_date: date,
+        historical: bool = False,
+        session: Any = None,
+        quality: Optional[FxQuality] = None,
     ) -> Tuple[float, bool, str]:
         from_norm = self._normalize_currency(from_currency)
         to_norm = self._normalize_currency(to_currency)
@@ -1770,13 +2178,18 @@ class PortfolioService:
         if from_norm == to_norm:
             return float(amount), False, "identity"
 
-        selected = self._select_best_fx_quote(
-            from_currency=from_norm,
-            to_currency=to_norm,
-            as_of_date=as_of_date,
-        )
+        key = (from_norm, to_norm, as_of_date)
+        if quality is not None and key in quality.quotes:
+            selected = quality.quotes[key]
+        else:
+            selected = self.repo.get_best_fx_quote(*key, session=session)
+            if quality is not None:
+                quality.quotes[key] = selected
+        if quality is not None and (selected is None or selected[1]):
+            quality.used_fallback = True
         if selected is not None:
-            raw_rate, is_stale, method, _ = selected
+            raw_rate, unreliable, method, quote_date = selected
+            is_stale = unreliable or (not historical and quote_date < as_of_date)
             if method == "direct_rate":
                 return float(amount) * raw_rate, is_stale, method
             return float(amount) / raw_rate, is_stale, method
@@ -1791,6 +2204,9 @@ class PortfolioService:
         from_currency: str,
         to_currency: str,
         as_of_date: date,
+        historical: bool = False,
+        session: Any = None,
+        quality: Optional[FxQuality] = None,
     ) -> Tuple[float, bool, str]:
         """Public conversion entry for cross-service consumers."""
         return self._convert_amount(
@@ -1798,6 +2214,9 @@ class PortfolioService:
             from_currency=from_currency,
             to_currency=to_currency,
             as_of_date=as_of_date,
+            historical=historical,
+            session=session,
+            quality=quality,
         )
 
     def _list_account_refresh_fx_pairs(
@@ -1887,79 +2306,77 @@ class PortfolioService:
         }
         for from_currency, to_currency in refresh_pairs:
             try:
-                rate = self._fetch_fx_rate_from_yfinance(
-                    from_currency=from_currency,
-                    to_currency=to_currency,
-                    as_of_date=as_of_date,
+                fetch_started_at = datetime.now()
+                quotes = self._fetch_fx_history_from_yfinance(
+                    from_currency=from_currency, to_currency=to_currency, as_of_date=as_of_date,
                 )
-                if rate is not None and rate > 0:
-                    self.repo.save_fx_rate(
-                        from_currency=from_currency,
-                        to_currency=to_currency,
-                        rate_date=as_of_date,
-                        rate=rate,
-                        source="yfinance",
-                        is_stale=False,
+                if quotes:
+                    saved_requested = self.repo.save_fx_history(
+                        from_currency, to_currency, as_of_date, quotes, fetch_started_at=fetch_started_at,
                     )
-                    summary["updated_count"] += 1
+                    summary["updated_count" if saved_requested else "stale_count"] += 1
                     continue
             except Exception as exc:
                 logger.warning(
-                    "FX online fetch failed for %s/%s on %s: %s",
+                    "FX refresh failed for %s/%s on %s: %s",
                     from_currency,
                     to_currency,
                     as_of_date.isoformat(),
                     exc,
                 )
 
-            fallback_quote = self._select_best_fx_quote(
+            fallback_quote = self.repo.get_best_fx_quote(
                 from_currency=from_currency,
                 to_currency=to_currency,
-                as_of_date=as_of_date,
+                as_of=as_of_date,
             )
             if fallback_quote is not None:
-                raw_rate, _, method, source = fallback_quote
-                effective_rate = raw_rate if method == "direct_rate" else (1.0 / raw_rate)
-                self.repo.save_fx_rate(
-                    from_currency=from_currency,
-                    to_currency=to_currency,
-                    rate_date=as_of_date,
-                    rate=effective_rate,
-                    source=source,
-                    is_stale=True,
-                )
+                # Cache fallback is read-only. Never stamp a prior quote with the request date.
                 summary["stale_count"] += 1
             else:
                 summary["error_count"] += 1
         return summary
 
     @staticmethod
-    def _fetch_fx_rate_from_yfinance(
+    def _fetch_fx_history_from_yfinance(
         *,
         from_currency: str,
         to_currency: str,
         as_of_date: date,
-    ) -> Optional[float]:
-        """Fetch latest available FX close rate around as_of date."""
+    ) -> Dict[date, float]:
+        """Collect valid daily closes by provider-local date, keeping the last valid duplicate."""
         if yf is None:
-            return None
-        symbol = f"{from_currency}{to_currency}=X"
-        ticker = yf.Ticker(symbol)
+            return {}
+        start = as_of_date - timedelta(days=7)
+        ticker = yf.Ticker(f"{from_currency}{to_currency}=X")
         history = ticker.history(
-            start=(as_of_date - timedelta(days=7)).isoformat(),
+            start=start.isoformat(),
             end=(as_of_date + timedelta(days=1)).isoformat(),
             interval="1d",
             auto_adjust=False,
         )
-        if history is None or history.empty or "Close" not in history:
-            return None
-        close = history["Close"].dropna()
-        if close.empty:
-            return None
-        value = float(close.iloc[-1])
-        if value <= 0:
-            return None
-        return value
+        if not isinstance(history, pd.DataFrame) or history.empty:
+            return {}
+        closes = history.get("Close")
+        if not isinstance(closes, pd.Series):
+            return {}
+
+        quotes: Dict[date, float] = {}
+        for label, value in closes.items():
+            if not isinstance(label, date) or pd.isna(label):
+                continue
+            quote_date = label.date() if isinstance(label, datetime) else label
+            if not start <= quote_date <= as_of_date:
+                continue
+            if isinstance(value, bool) or not isinstance(value, Real):
+                continue
+            try:
+                rate = float(value)
+            except (OverflowError, ValueError):
+                continue
+            if 0 < rate < math.inf:
+                quotes[quote_date] = rate
+        return quotes
 
     def _require_active_account(self, account_id: int) -> Any:
         account = self.repo.get_account(account_id, include_inactive=False)
@@ -2094,7 +2511,11 @@ class PortfolioService:
         )
 
     @staticmethod
-    def _account_to_dict(row: Any) -> Dict[str, Any]:
+    def _account_to_dict(
+        row: Any,
+        ledger_scope: Optional[str] = None,
+        previous_ledger_scopes: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
         return {
             "id": row.id,
             "owner_id": row.owner_id,
@@ -2105,6 +2526,8 @@ class PortfolioService:
             "is_active": bool(row.is_active),
             "created_at": row.created_at.isoformat() if row.created_at else None,
             "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+            "ledger_scope": ledger_scope,
+            "previous_ledger_scopes": list(previous_ledger_scopes) if previous_ledger_scopes is not None else [],
         }
 
     @staticmethod

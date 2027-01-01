@@ -68,7 +68,7 @@
 | 類型 | 支援 |
 |------|------|
 | AI 模型 | [Modelflare](https://modelflare.dev/sign-up?utm_source=github&utm_campaign=daily_stock_analysis)、[x6.ai](https://console.x6pro.io/register?code=zJ2qSdns)、Gemini、OpenAI 兼容、DeepSeek、通義千問、Claude、Ollama 本地模型等 |
-| 行情數據 | [TickPlus（推薦）](http://www.tickplus.org/register?reg=5433cf922395)、AkShare、Tushare、Pytdx、Baostock、YFinance、Longbridge |
+| 行情數據 | AkShare、Tushare、Pytdx、Baostock、YFinance、Longbridge |
 | 新聞搜尋 | [SerpAPI](https://serpapi.com/github-daily-stock-analysis)、Tavily、Bocha、Brave、MiniMax、SearXNG |
 | 社交輿情 | Stock Sentiment API（Reddit / X / Polymarket，僅美股，可選） |
 
@@ -76,7 +76,7 @@
 
 ## 🚀 快速開始
 
-### 方式一：[GitHub Actions（推薦）](https://www.bilibili.com/video/BV11FEb66EXG/)
+### 方式一：GitHub Actions（推薦） · [示範影片](https://www.bilibili.com/video/BV1SfSjz6Ejt/)
 
 > 5 分鐘完成部署，零成本，無需伺服器。
 
@@ -95,13 +95,14 @@
 | Secret 名稱 | 說明 | 必填 |
 |-------------|------|:----:|
 | `MODELFLARE_KEY` | [Modelflare](https://modelflare.dev/sign-up?utm_source=github&utm_campaign=daily_stock_analysis) API Key，單密鑰直連全球熱門大模型 | **推薦** |
+| `LLM_X6AI_API_KEY` | [x6.ai](https://console.x6pro.io/register?code=zJ2qSdns) API Key，低成本接入 Claude、GPT 等 100+ 模型（渠道模式，需在 Variables 配套配置，見 [配置範例](./llm-providers.md#x6ai-聚合平台)） | **推薦** |
 | `GEMINI_API_KEY` | Google Gemini API Key | 可選 |
 | `DEEPSEEK_API_KEY` | DeepSeek 官方 API Key | 可選 |
 | `ANTHROPIC_API_KEY` | Anthropic Claude API Key | 可選 |
 | `OPENAI_API_KEY` | OpenAI 兼容中轉站 / 官方 API Key | 可選 |
 | `OPENAI_BASE_URL` / `OPENAI_MODEL` | 使用 OpenAI 兼容中轉站時填寫（支援原始模型 ID；若上游 ID 本身以 `openai/` 開頭如 `openai/gpt-4o`，需寫為 `openai/openai/gpt-4o`） | 可選 |
 
-> **使用 [x6.ai](https://console.x6pro.io/register?code=zJ2qSdns)（推薦，低成本接入 Claude、GPT 等 100+ 模型）**：x6.ai 採用渠道模式，除在 **Secrets** 新增 `LLM_X6AI_API_KEY` 外，須同步在 **Variables** 配置 `LLM_CHANNELS=x6ai`、`LLM_X6AI_PROTOCOL=openai`、`LLM_X6AI_BASE_URL=https://api.x6.ai/v1` 與 `LLM_X6AI_MODELS=<控制台模型ID>`（僅填 `LLM_X6AI_API_KEY` 不會生效；若控制台模型 ID 本身以 `openai/` 開頭如 `openai/gpt-4o`，需寫為 `openai/openai/gpt-4o` 以保留上游前綴，可用模型以 [x6.ai 模型 API 文件](https://x6.ai/zh/docs/api/models) 與帳號連線測試為準）。Ollama 更適合本地 / Docker 部署，GitHub Actions 推薦使用雲端 API。
+> Ollama 更適合本地 / Docker 部署，GitHub Actions 推薦使用雲端 API。
 
 **通知渠道配置（至少配置一個）**
 
@@ -144,7 +145,6 @@
 
 | Secret 名稱 | 適用市場 | 說明 |
 |-------------|:--------:|------|
-| `TICKPLUS_API_KEY` | A 股 / ETF | [TickPlus（推薦）](http://www.tickplus.org/register?reg=5433cf922395)，日 K、即時行情與名稱查詢 |
 | `TUSHARE_TOKEN` | A 股 | 提升歷史行情穩定性 |
 | `LONGBRIDGE_OAUTH_CLIENT_ID` + `LONGBRIDGE_OAUTH_TOKEN_CACHE_B64` | 港股/美股 | 補齊量比、換手率、PE 等欄位 |
 
@@ -162,7 +162,7 @@
 
 預設每個工作日 18:00（北京時間）自動執行，也可手動觸發。預設非交易日（含 A/H/US 節假日）不執行；強制運行、交易日檢查、斷點續傳等規則見 [完整指南](./full-guide.md#定时任务配置)。
 
-### 方式二：[客戶端配置教程](https://www.bilibili.com/video/BV11FEb66Eyr/) / 本地運行 / Docker 部署
+### 方式二：客戶端配置教程 / 本地運行 / Docker 部署 · [示範影片](https://www.bilibili.com/video/BV1SZSjz3EXW/)
 
 Windows 原始碼安裝建議使用較短的專案路徑（例如 `C:\dsa`）。若遇到相依套件路徑過長的錯誤，請參閱 [安裝疑難排解](./FAQ.md#windows-依赖安装路径过长)。
 

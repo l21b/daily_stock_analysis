@@ -45,6 +45,9 @@ def chat_stock_index(tmp_path, monkeypatch):
         row("00981.HK", "00981", "中芯国际", market="HK"),
         row("005930.KS", "005930.KS", "三星电子", market="KR"),
         row("AAPL", "AAPL", "苹果", market="US"),
+        row("USBPRH", "USBPRH", "US DEPOSITORY SHARES", market="US"),
+        row("SHOPRH", "SHOPRH", "SUNSTONE HTL.INVRS. 6 125 CUM.RED.PREF. SR.H", market="US"),
+        row("AAMPRA", "AAMPRA", "Example Preferred", market="US"),
     ]
     path = tmp_path / "stocks.index.json"
     path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
@@ -87,6 +90,11 @@ def action_chat_api(actual_chat_api, monkeypatch):
 @pytest.mark.parametrize("arch", ["single", "multi"])
 @pytest.mark.parametrize("prior,message,expected,clarify", [
     (None, "不要分析300750", None, False),
+    (None, "不分析贵州茅台", None, False),
+    ("300750", "不分析贵州茅台", "300750", False),
+    ("300750", "如果不分析贵州茅台会怎样？", "300750", True),
+    ("300750", "Analyze AAPL only if there is no active stock", "300750", False),
+    ("300750", "Please analyze AAPL, NVDA and TSLA in depth", "300750", True),
     ("600519", "不要改看300750，继续分析600519", "600519", False),
     ("600519", "是否改看300750？", "600519", True),
     (None, "是否改看300750？", None, True),
@@ -351,6 +359,10 @@ def test_convergence_real_news_handler_ignores_model_subject_name(db, chat_stock
     ("分析５１０３００", ["sh510300"]),
     ("分析159915", ["sz159915"]),
     ("分析005930.KS", ["005930.KS"]),
+    ("分析6488.TWO.", ["6488.TWO"]),
+    ("改看5483.two", ["5483.TWO"]),
+    ("分析6488.TWOX", []),
+    ("分析6488.TWO.FOO", []),
     ("从000001改看000001.SH", ["sz000001", "sh000001"]),
     ("从600519改看600519", ["sh600519", "sh600519"]),
 ])
@@ -384,6 +396,8 @@ def test_convergence_casefold_name_expansion_maps_back_to_nfkc_coordinates(chat_
 @pytest.mark.parametrize("message,expected", [
     ("茅台现在适合买入吗？", "600519"),
     ("波浪理论看宁德时代", "300750"),
+    ("分析6488.TWO", "6488.TWO"),
+    ("分析2330.TW", "2330.TW"),
 ])
 def test_convergence_existing_web_stock_prompts_still_confirm_via_real_api(actual_chat_api, db, message, expected):
     client, requests, _config = actual_chat_api
@@ -447,16 +461,20 @@ def test_convergence_analysis_family_reads_only_bound_index_cache(db, chat_stock
             {"date": target_date - timedelta(days=i), "close": base + i, "open": base + i,
              "high": base + i + 1, "low": base + i - 1, "volume": 1000 + i,
              "ma5": base + i, "ma10": base + i, "ma20": base + i}
-            for i in range(90)
+            for i in range(250 if tool_name == "calculate_ma" else 90)
         ]), code, "fixture")
     reads = []
-    original = db.get_data_range
 
-    def observed(code, *args, **kwargs):
-        reads.append(code)
-        return original(code, *args, **kwargs)
+    def observe_read(original):
+        def observed(code, *args, **kwargs):
+            reads.append(code)
+            return original(code, *args, **kwargs)
+        return observed
 
-    monkeypatch.setattr(db, "get_data_range", observed)
+    # MA reads bars and gap markers in one snapshot. Track both paths so
+    # a fallback that queried a different stock would also fail this test.
+    for method in ("get_data_range", "get_data_range_with_close_gaps"):
+        monkeypatch.setattr(db, method, observe_read(getattr(db, method)))
     monkeypatch.setattr(history_loader, "_get_fetcher_manager", lambda: pytest.fail("fresh complete cache"))
     identity = StockIdentity.from_code("sh000001", default_index_registry())
     scope = StockScope(expected_stock_code="sh000001", allowed_stock_codes={"sh000001"}, strict=True, identities=(identity,))
@@ -775,6 +793,257 @@ def _resolve(service, session_id, message, skills=None, **kwargs):
                                         skills, **kwargs)
 
 
+def test_english_report_switch_persists_only_explicit_target(db):
+    from src.services.agent_chat_session_service import AgentChatSessionService
+
+    service = AgentChatSessionService(db)
+    sid = "english-report"
+    for message in ("分析 MSFT", "Please analyze Apple Inc. in depth"):
+        db.save_conversation_user_turn(sid, message, None)
+    db.ensure_chat_session_generation(sid)
+    assert service.get_session_detail(sid, limit=1).active_stock_context["stock_code"] == "MSFT"
+    turn = _resolve(service, sid, "Please analyze APPLE(AAPL) in depth",
+                    context={"stock_code": "AAPL", "previous_price": 123})
+    assert turn.stock_scope.allowed_stock_codes == {"AAPL"}
+    assert turn.effective_context["previous_price"] == 123
+    service.commit_user_turn(turn)
+    assert _resolve(service, sid, "风险呢").active_stock_context["stock_code"] == "AAPL"
+
+
+def test_openreview_pr2859_counterexamples_session_replay_and_real_tool_scope(db):
+    from src.agent.factory import get_tool_registry
+    from src.agent.tools.execution import _resolve_tool_stock_access
+    from src.services.agent_chat_session_service import AgentChatSessionService
+
+    service = AgentChatSessionService(db)
+    tool_registry = get_tool_registry()
+
+    # 1) Legacy version-0 replay keeps MSFT for conditionals/quotes/denials/questions
+    #    and invalidates to None (never confirming 000858) on an unconfirmed
+    #    affirmative multi-target change ("分析000858，另外想问600519现在能买吗？").
+    replay_cases = [
+        ("v0-ershi-code", "如果不分析贵州茅台而是分析000858会怎样？", "MSFT"),
+        ("v0-ershi-compare", "如果不分析贵州茅台而是比较五粮液和山西汾酒会怎样？", "MSFT"),
+        ("v0-en-cond", "Please analyze only if there is no active stock: Apple(AAPL) in depth", "MSFT"),
+        ("v0-comma-question", "如果当前没有主标的，600519现在能买吗？", "MSFT"),
+        ("v0-crlf-question", "如果当前没有主标的，\r\n600519现在能买吗？", "MSFT"),
+        ("v0-multi-question", "我有两个问题：\n600519现在能买吗？\n000858现在能买吗？", "MSFT"),
+        ("v0-lingwai-question", "我有两个问题：\n600519现在能买吗？\n另外请问000858现在能买吗？", "MSFT"),
+        ("v0-why-ershi", "为什么不分析600519而是分析000858？", "MSFT"),
+        ("v0-en-denied-cmp", "Do not compare AAPL vs NVDA", "MSFT"),
+        ("v0-en-if-cmp", "If I compare AAPL vs NVDA, what happens?", "MSFT"),
+        ("v0-en-trailing-if-cmp", "Compare AAPL and NVDA only if there is no active stock", "MSFT"),
+        ("v0-en-curly-dont-cmp", "Don\u2019t compare AAPL and NVDA", "MSFT"),
+        ("v0-adj-single-quote", "'分析600519'是什么意思？", "MSFT"),
+        ("v0-coord-denial", "不要看600519或分析000858", "MSFT"),
+        ("v0-mixed-cjk-cond", "Please analyze only if 空仓(510300) in depth", "MSFT"),
+        ("v0-shunbian-q", "600519现在能买吗？顺便请问000858现在能买吗？", "MSFT"),
+        ("v0-lingwai-xiangwen", "分析000858，另外想问600519现在能买吗？", None),
+    ]
+    for sid, msg, expected_replay in replay_cases:
+        db.save_conversation_user_turn(sid, "分析 MSFT", None)
+        db.save_conversation_user_turn(sid, msg, None)
+        db.ensure_chat_session_generation(sid)
+        detail = service.get_session_detail(sid, limit=1)
+        assert (detail.active_stock_context or {}).get("stock_code") == expected_replay, sid
+
+    # 2) Live session turns, follow-up inheritance, and real execution.py stock_scope_violation guard.
+    live_cases = [
+        ("live-ershi-switch", "如果不分析贵州茅台而是分析五粮液会怎样？", "MSFT", True, {"MSFT"}, ["000858"]),
+        ("live-ershi-compare", "如果不分析贵州茅台而是比较五粮液和山西汾酒会怎样？", "MSFT", True, {"MSFT"}, ["000858", "600809"]),
+        ("live-en-cond", "Please analyze only if there is no active stock: Apple(AAPL) in depth", "MSFT", False, {"MSFT"}, ["AAPL"]),
+        ("live-comma-q", "如果当前没有主标的，600519现在能买吗？", "MSFT", True, {"MSFT"}, ["600519"]),
+        ("live-multi-q", "我有两个问题：\n600519现在能买吗？\n000858现在能买吗？", "MSFT", True, {"MSFT"}, ["600519", "000858"]),
+        ("live-shunbian-q", "600519现在能买吗？顺便请问000858现在能买吗？", "MSFT", True, {"MSFT"}, ["600519", "000858"]),
+        ("live-lingwai-xiangwen", "分析000858，另外想问600519现在能买吗？", "MSFT", True, {"MSFT"}, ["000858", "600519"]),
+        ("live-dan-compare", "不分析行业走势但仍请比较五粮液和山西汾酒", "MSFT", False, {"MSFT", "000858", "600809"}, ["600519"]),
+        ("live-dan-question", "五粮液现在能买吗但暂不分析行业走势", "000858", False, {"000858"}, ["MSFT"]),
+        ("live-double-neg-1", "不得不分析贵州茅台", "600519", False, {"600519"}, ["MSFT"]),
+        ("live-double-neg-2", "不能不分析贵州茅台", "600519", False, {"600519"}, ["MSFT"]),
+        ("live-denied-cmp-obj", "不分析600519和000858的对比数据，只分析600809", "600809", False, {"600809"}, ["600519", "000858"]),
+        ("live-multi-cmp", "比较600519和000858不要比较600809和300750", "MSFT", False, {"MSFT", "600519", "000858"}, ["600809", "300750"]),
+        ("live-en-denied-cmp", "Do not compare AAPL vs NVDA", "MSFT", False, {"MSFT"}, ["AAPL", "NVDA", "VS"]),
+        ("live-en-vs-depth", "Please analyze AAPL vs. TSLA in depth", "MSFT", False, {"MSFT", "AAPL", "TSLA"}, ["VS", "DEPTH"]),
+        ("live-zdm-q", "600519现在值得买吗？", "600519", False, {"600519"}, ["300785"]),
+        ("live-zdm-cmp", "不分析行业走势但仍请比较五粮液和山西汾酒哪个更值得买", "MSFT", False, {"MSFT", "000858", "600809"}, ["300785"]),
+        ("live-adobe-paren", "Please analyze ADOBE (NAS)(ADBE) in depth", "ADBE", False, {"ADBE"}, ["MSFT"]),
+        ("live-hk-paren", "Please analyze 香格里拉(亚洲)(HK00069) in depth", "HK00069", False, {"HK00069"}, ["MSFT"]),
+        ("live-apple-comma", "Please analyze Apple, Inc.(AAPL) in depth", "AAPL", False, {"AAPL"}, ["MSFT"]),
+        ("live-pos-then-neg", "只分析000858不要分析600519", "000858", False, {"000858"}, ["600519"]),
+    ]
+    for sid, msg, expected_active, expect_clarify, expected_scope, denied_codes in live_cases:
+        init = _resolve(service, sid, "分析 MSFT")
+        service.commit_user_turn(init)
+        turn = _resolve(service, sid, msg)
+        assert (turn.active_stock_context or {}).get("stock_code") == expected_active, sid
+        assert bool(turn.clarification) is expect_clarify, sid
+        assert turn.stock_scope.allowed_stock_codes == expected_scope, sid
+        for allowed in expected_scope:
+            err, _access = _resolve_tool_stock_access(
+                tool_registry, "get_daily_history", {"stock_code": allowed}, turn.stock_scope,
+            )
+            assert err is None, (sid, allowed, err)
+        for denied in denied_codes:
+            err, _access = _resolve_tool_stock_access(
+                tool_registry, "get_daily_history", {"stock_code": denied}, turn.stock_scope,
+            )
+            assert err and err["error"] == "stock_scope_violation", (sid, denied, err)
+        service.commit_user_turn(turn)
+        followup = _resolve(service, sid, "风险呢")
+        assert (followup.active_stock_context or {}).get("stock_code") == expected_active, sid
+
+
+@pytest.mark.parametrize("arch", ["single", "multi"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_openreview_pr2859_counterexamples_http_stream_and_nonstream(
+    action_chat_api, bundled_chat_stock_index, db, monkeypatch, arch, stream,
+):
+    from datetime import date, timedelta
+    import pandas as pd
+    from src.agent.llm_adapter import LLMResponse, LLMToolAdapter, ToolCall
+
+    client, requests, calls, config = action_chat_api
+    config.agent_arch = arch
+    endpoint = "/api/v1/agent/chat/stream" if stream else "/api/v1/agent/chat"
+
+    # Seed recognizable SQLite OHLCV rows for every allowed probe code so
+    # multi-agent get_analysis_context tool calls execute real DB reads and
+    # return concrete seeded prices without errors.
+    seeded_prices = {
+        "MSFT": 412.5,
+        "000858": 152.0,
+        "600519": 1688.0,
+        "600809": 228.0,
+        "ADBE": 515.0,
+        "AAPL": 224.25,
+        "VS": 3.75,
+    }
+    seed_day = date(2026, 10, 6)
+    for code, close_price in seeded_prices.items():
+        db.save_daily_data(
+            pd.DataFrame([
+                {
+                    "date": seed_day - timedelta(days=1),
+                    "open": close_price - 1.0,
+                    "high": close_price,
+                    "low": close_price - 2.0,
+                    "close": close_price - 1.0,
+                    "volume": 100000,
+                },
+                {
+                    "date": seed_day,
+                    "open": close_price,
+                    "high": close_price + 1.0,
+                    "low": close_price - 1.0,
+                    "close": close_price,
+                    "volume": 120000,
+                },
+            ]),
+            code,
+            "fixture",
+        )
+
+    # For multi-agent turns, emit real tool calls through ToolSurface so each
+    # non-clarify HTTP turn verifies both a real SQLite read returning the
+    # seeded close price on an allowed code and a real stock_scope_violation
+    # on a denied code.
+    probe_state = {"allowed": None, "denied": None, "probed": False, "seen_messages": []}
+
+    def controlled_multi_model(_self, messages, *_args, **_kwargs):
+        calls.append(messages)
+        probe_state["seen_messages"].append([dict(row) for row in messages])
+        if probe_state["allowed"] and probe_state["denied"] and not probe_state["probed"]:
+            probe_state["probed"] = True
+            return LLMResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="probe-allowed-sqlite",
+                        name="get_analysis_context",
+                        arguments={"stock_code": probe_state["allowed"]},
+                    ),
+                    ToolCall(
+                        id="probe-denied-scope",
+                        name="get_daily_history",
+                        arguments={"stock_code": probe_state["denied"]},
+                    ),
+                ],
+                model="fixture",
+                provider="fixture",
+            )
+        return LLMResponse(
+            content='{"signal":"hold","confidence":0.5,"reasoning":"controlled action"}',
+            model="fixture",
+            provider="fixture",
+        )
+
+    if arch == "multi":
+        monkeypatch.setattr(LLMToolAdapter, "call_with_tools", controlled_multi_model)
+
+    cases = [
+        # All 9 original OpenReview scenarios
+        ("ershi-switch", "如果不分析贵州茅台而是分析五粮液会怎样？", "MSFT", True, {"MSFT"}, None, None),
+        ("ershi-compare", "如果不分析贵州茅台而是比较五粮液和山西汾酒会怎样？", "MSFT", True, {"MSFT"}, None, None),
+        ("en-cond", "Please analyze only if there is no active stock: Apple(AAPL) in depth", "MSFT", False, {"MSFT"}, "MSFT", "AAPL"),
+        ("comma-q", "如果当前没有主标的，600519现在能买吗？", "MSFT", True, {"MSFT"}, None, None),
+        ("multi-q", "我有两个问题：\n600519现在能买吗？\n000858现在能买吗？", "MSFT", True, {"MSFT"}, None, None),
+        ("dan-compare", "不分析行业走势但仍请比较五粮液和山西汾酒", "MSFT", False, {"MSFT", "000858", "600809"}, "000858", "600519"),
+        ("dan-question", "五粮液现在能买吗但暂不分析行业走势", "000858", False, {"000858"}, "000858", "MSFT"),
+        ("double-neg-1", "不得不分析贵州茅台", "600519", False, {"600519"}, "600519", "MSFT"),
+        ("double-neg-2", "不能不分析贵州茅台", "600519", False, {"600519"}, "600519", "MSFT"),
+        # Key Round 2 & Round 3 regression scenarios across HTTP + real multi-agent tool guard
+        ("denied-cmp-obj", "不分析600519和000858的对比数据，只分析600809", "600809", False, {"600809"}, "600809", "000858"),
+        ("en-denied-cmp", "Do not compare AAPL vs NVDA", "MSFT", False, {"MSFT"}, "MSFT", "AAPL"),
+        ("zdm-question", "600519现在值得买吗？", "600519", False, {"600519"}, "600519", "300785"),
+        ("adobe-paren", "Please analyze ADOBE (NAS)(ADBE) in depth", "ADBE", False, {"ADBE"}, "ADBE", "MSFT"),
+        ("cn-static-alias", "Please analyze 苹果(AAPL) in depth", "AAPL", False, {"AAPL"}, "AAPL", "MSFT"),
+        ("real-vs-cn", "请分析 VS 的走势", "VS", False, {"VS"}, "VS", "MSFT"),
+        ("gdp-cpi-macro", "Compare GDP growth and CPI inflation", "MSFT", False, {"MSFT"}, "MSFT", "GDP"),
+        ("shunbian-q", "600519现在能买吗？顺便请问000858现在能买吗？", "MSFT", True, {"MSFT"}, None, None),
+    ]
+    for idx, (tag, msg, expected_active, expect_clarify, expected_scope, allowed_probe, denied_probe) in enumerate(cases):
+        sid = f"pr2859-{arch}-{int(stream)}-{idx}-{tag}"
+        probe_state.update({"allowed": None, "denied": None, "probed": False, "seen_messages": []})
+        seed = client.post("/api/v1/agent/chat", json={"session_id": sid, "message": "分析 MSFT", "skills": []})
+        assert seed.status_code == 200
+        before_count = len(requests) + len(calls)
+        before_requests = len(requests)
+        probe_state.update({"allowed": allowed_probe, "denied": denied_probe, "probed": False, "seen_messages": []})
+        resp = client.post(endpoint, json={"session_id": sid, "message": msg, "skills": []})
+        assert resp.status_code == 200
+        if stream:
+            events = [json.loads(line[6:]) for line in resp.text.splitlines() if line.startswith("data: ")]
+            assert events[0]["type"] == "accepted" and events[-1]["type"] == "done"
+            accepted_code = (events[0]["active_stock_context"] or {}).get("stock_code")
+        else:
+            body = resp.json()
+            accepted_code = (body["active_stock_context"] or {}).get("stock_code")
+        assert accepted_code == expected_active, (arch, stream, tag)
+        snap = db.read_chat_session_snapshot(sid)
+        assert (snap["active_stock_context"] or {}).get("stock_code") == expected_active, (arch, stream, tag)
+        if expect_clarify:
+            assert len(requests) + len(calls) == before_count, (arch, stream, tag)
+        elif arch == "single":
+            assert len(requests) > before_requests, (arch, stream, tag)
+            assert requests[-1].stock_scope.allowed_stock_codes == expected_scope, (arch, stream, tag)
+        else:
+            assert probe_state["probed"], (arch, stream, tag)
+            tool_rows = [
+                row for rows in probe_state["seen_messages"] for row in rows if row.get("role") == "tool"
+            ]
+            allowed_rows = [row for row in tool_rows if row.get("tool_call_id") == "probe-allowed-sqlite"]
+            denied_rows = [row for row in tool_rows if row.get("tool_call_id") == "probe-denied-scope"]
+            assert allowed_rows, (arch, stream, tag, tool_rows)
+            allowed_payload = json.loads(allowed_rows[0]["content"])
+            assert "error" not in allowed_payload, (arch, stream, tag, allowed_payload)
+            assert allowed_payload.get("code") == allowed_probe, (arch, stream, tag, allowed_payload)
+            assert allowed_payload.get("today", {}).get("close") == seeded_prices[allowed_probe], (
+                arch, stream, tag, allowed_payload,
+            )
+            assert denied_rows and "stock_scope_violation" in denied_rows[0].get("content", ""), (
+                arch, stream, tag, denied_rows,
+            )
+
+
 def test_service_accepts_unique_names_but_not_client_hints_and_preserves_followup_source(db, chat_stock_index):
     from src.services.agent_chat_session_service import AgentChatSessionService
 
@@ -946,6 +1215,9 @@ def test_existing_code_tokens_are_not_lost_before_parser(token):
     (None, "比较600519和300750", "", {"600519", "300750"}),
     (None, "什么是止损策略", "", set()),
     ("分析600519", "和300750比较", "600519", {"600519", "300750"}),
+    ("分析600519", "改看6488.two", "6488.TWO", {"6488.TWO"}),
+    ("分析600519", "分析6488.TWO", "6488.TWO", {"6488.TWO"}),
+    (None, "比较6488.TWO和2330.TW", "", {"6488.TWO", "2330.TW"}),
 ])
 def test_real_multi_factory_prepare_consumes_resolved_null_and_scope(
     db, chat_stock_index, monkeypatch, prior, message, main, allowed,
@@ -1056,6 +1328,46 @@ def test_actual_chat_api_explicit_empty_skills_uses_builtin_not_config_default(a
     assert configured.skill_instructions not in requests[0].system_prompt
     assert db.get_conversation_session_selected_skill_ids("api-empty-skill") == []
     assert len([row for row in db.get_conversation_messages("api-empty-skill") if row["role"] == "user"]) == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("message", [
+    "US DEPOSITORY SHARES",
+    "SUNSTONE HTL.INVRS. 6 125 CUM.RED.PREF. SR.H",
+    "Analyze US DEPOSITORY SHARES(BPRH)",
+])
+def test_catalog_name_with_reinterpreted_ticker_requests_clarification(actual_chat_api, db, stream, message):
+    client, requests, _config = actual_chat_api
+    for prior in (False, True):
+        sid = f"catalog-{prior}"
+        expected = None
+        if prior:
+            response = client.post("/api/v1/agent/chat", json={"session_id": sid, "message": "分析AAPL"})
+            assert response.status_code == 200
+            expected = response.json()["active_stock_context"]
+            assert expected["stock_code"] == "AAPL"
+        before = db.read_chat_session_snapshot(sid)["active_stock_context"]
+        count = len(requests)
+        response = client.post("/api/v1/agent/chat" + ("/stream" if stream else ""), json={
+            "session_id": sid, "message": message, "skills": [],
+        })
+        assert response.status_code == 200
+        payload = response.json() if not stream else next(
+            json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")
+        )
+        assert payload["active_stock_context"] == expected
+        assert db.read_chat_session_snapshot(sid)["active_stock_context"] == before
+        assert len(requests) == count
+
+
+def test_chat_preserves_unambiguous_catalog_tickers_and_explicit_us_prefix(chat_stock_index):
+    from src.agent.chat_object_decision import decide_chat_object, validate_chat_identity
+    from src.services.agent_chat_session_service import _stock_lookup
+
+    registry, lookup = _stock_lookup()
+    result = decide_chat_object("Example Preferred", None, registry, lookup)
+    assert result.kind == "confirm" and result.target.identity.canonical_id == "AAMPRA"
+    assert validate_chat_identity("USAAPL", registry, lookup).canonical_id == "AAPL"
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -1840,7 +2152,8 @@ def test_legacy_history_read_preserves_existing_stock_and_index_cache_routes(db,
         assert set(frame["close"]) == {price}
 
 
-def test_strict_history_fallback_routes_frozen_target_and_writes_only_index(db, monkeypatch):
+@pytest.mark.parametrize("target_day,bar_day", [(9, "2026-10-09"), (6, "2026-09-30")])
+def test_strict_history_fallback_routes_frozen_target_and_writes_only_index(db, monkeypatch, target_day, bar_day):
     from datetime import date, timedelta
     import pandas as pd
     from data_provider.base import DataFetcherManager
@@ -1850,7 +2163,9 @@ def test_strict_history_fallback_routes_frozen_target_and_writes_only_index(db, 
     from src.agent.tools.registry import ToolRegistry
     from src.services import history_loader, stock_list_parser
 
-    target = date(2026, 10, 6)
+    # A frozen National Day holiday can only return the preceding session's close.
+    target = date(2026, 10, target_day)
+    bar_date = date.fromisoformat(bar_day)
     registry = stock_list_parser.default_index_registry()
     identity = StockIdentity.from_code("sh000001", registry)
     stock_bars = pd.DataFrame([{"date": target - timedelta(days=i), "close": 111} for i in range(30)])
@@ -1864,7 +2179,11 @@ def test_strict_history_fallback_routes_frozen_target_and_writes_only_index(db, 
 
     def fetch_index(parsed, **kwargs):
         calls.append(parsed)
-        return pd.DataFrame([{"date": target, "close": 333}]), "controlled-index"
+        rows = [{"date": bar_date, "close": 333}]
+        if target != bar_date:
+            # A provider may append a non-final quote at the requested cutoff.
+            rows.append({"date": target, "close": 444})
+        return pd.DataFrame(rows), "controlled-index"
 
     monkeypatch.setattr(manager, "_get_cn_index_daily_data", fetch_index)
 
@@ -1891,7 +2210,8 @@ def test_strict_history_fallback_routes_frozen_target_and_writes_only_index(db, 
     assert [(item.asset_type, item.canonical_id) for item in calls] == [("index", "sh000001")]
     assert json.loads(result[1])["data"][0]["close"] == 333
     assert {row.close for row in db.get_data_range("000001", target - timedelta(days=40), target)} == {111}
-    assert [row.close for row in db.get_data_range("sh000001", target - timedelta(days=40), target)] == [333]
+    saved = db.get_data_range("sh000001", target - timedelta(days=40), target)
+    assert [(row.date, row.close) for row in saved] == [(bar_date, 333)]
 
 
 @pytest.mark.parametrize("arch", ["single", "multi"])
@@ -2382,6 +2702,19 @@ def bundled_chat_stock_index(tmp_path, monkeypatch, _bundled_stock_index_snapsho
 @pytest.mark.parametrize("message,kind,code", [
     ("请深入分析 长电科技(600584.SH)", "confirm", "600584"),
     ("长电科技", "confirm", "600584"),
+    ("SK Hynix", "confirm", "000660.KS"),
+    ("分析 samsung sdi", "confirm", "006400.KS"),
+    ("分析 에코프로비엠", "confirm", "247540.KQ"),
+    ("分析 KB Financial", "confirm", "105560.KS"),
+    ("分析 KB", "confirm", "KB"),
+    ("分析 Samsung", "confirm", "005930.KS"),
+    ("分析 SK Hynix(034730.KS)", "clarify", None),
+    ("Analyze US DEPOSITORY SHARES(BPRH)", "clarify", None),
+    ("Please analyze US DEPOSITORY SHARES, Inc.(BPRH) in depth", "clarify", None),
+    ("Analyze US DS(BPRP)", "clarify", None),
+    ("Analyze BPRH", "confirm", "BPRH"),
+    ("Analyze Samsung SDI(006400.KS)", "confirm", "006400.KS"),
+    ("不要分析 SK Hynix", "maintain", None),
     ("分析长电", "confirm", "600900"),
     ("分析长电科技(600900.SH)", "clarify", None),
     ("分析贵州茅台(600584.SH)", "clarify", None),
@@ -2410,6 +2743,16 @@ def test_full_registered_name_owns_embedded_mentions(bundled_chat_stock_index, m
         assert {identity.stock_code for identity in decision.participants} == {"600584", "600900"}
 
 
+def test_unique_alias_keeps_a_separate_short_name_in_comparisons(bundled_chat_stock_index):
+    from src.agent.chat_object_decision import decide_chat_object
+    from src.services.agent_chat_session_service import _stock_lookup
+
+    registry, lookup = _stock_lookup()
+    result = decide_chat_object("比较 Samsung SDI 和 Samsung", None, registry, lookup)
+    assert result.kind == "compare"
+    assert {identity.stock_code for identity in result.participants} == {"006400.KS", "005930.KS"}
+
+
 @pytest.fixture
 def actual_bundled_chat_api(actual_chat_api, bundled_chat_stock_index):
     # Keep the real HTTP/session/executor chain; only the model boundary is
@@ -2424,6 +2767,8 @@ def actual_bundled_chat_api(actual_chat_api, bundled_chat_stock_index):
     ("请深入分析 平安银行(000001.SZ)", "000001"),
     ("请深入分析 中信银行(601998.SH)", "601998"),
     ("请深入分析 京东方A(000725.SZ)", "000725"),
+    ("分析 SK Hynix", "000660.KS"),
+    ("分析 Samsung SDI", "006400.KS"),
     ("分析长电科技(600900.SH)", None),
 ])
 def test_actual_chat_api_full_name_overlap(actual_bundled_chat_api, stream, message, code):
@@ -2447,6 +2792,8 @@ def test_actual_chat_api_full_name_overlap(actual_bundled_chat_api, stream, mess
         assert accepted["active_stock_context"]["stock_code"] == code
         assert final["content"] == "controlled API answer"
         assert len(requests) == 1
+        assert requests[0].stock_scope.allowed_stock_codes == {code}
+        assert [identity.stock_code for identity in requests[0].stock_scope.identities] == [code]
 
 
 @pytest.mark.parametrize("stream", [False, True])
